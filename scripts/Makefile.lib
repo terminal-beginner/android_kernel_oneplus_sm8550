@@ -205,6 +205,8 @@ endif
 endif
 
 part-of-module = $(if $(filter $(basename $@).o, $(real-obj-m)),y)
+part-of-builtin = $(if $(filter $(basename $@).o, $(real-obj-y) $(lib-y)),y)
+is-kernel-object = $(or $(part-of-builtin),$(part-of-module))
 quiet_modtag = $(if $(part-of-module),[M],   )
 
 modkern_cflags =                                          \
