@@ -394,7 +394,7 @@ void activate_page(struct page *page)
 }
 #endif
 
-static void __lru_cache_activate_page(struct page *page)
+noinline void __lru_cache_activate_page(struct page *page)
 {
 	struct pagevec *pvec;
 	int i;
