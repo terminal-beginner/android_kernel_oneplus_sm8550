@@ -2948,8 +2948,8 @@ static int proc_csv_stat_show(struct seq_file *s, void *v)
 		   global_node_page_state(NR_ANON_THPS) * HPAGE_CONT_PTE_NR,
 		   chp_page_state(HPAGE_POOL_CMA) * HPAGE_CONT_PTE_NR,
 		   chp_page_state(HPAGE_POOL_BUDDY) * HPAGE_CONT_PTE_NR,
-		   0,
-		   0,
+		   0UL,
+		   0UL,
 		   pool->count[HPAGE_POOL_CMA] * HPAGE_CONT_PTE_NR +
 		   pool->count[HPAGE_POOL_BUDDY] * HPAGE_CONT_PTE_NR,
 		   events[PGPGIN], events[PGPGOUT]);
