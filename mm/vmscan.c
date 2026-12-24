@@ -2798,7 +2798,11 @@ static void prepare_scan_count(pg_data_t *pgdat, struct scan_control *sc)
 	unsigned long file;
 	struct lruvec *target_lruvec;
 
-	if (lru_gen_enabled())
+	if (lru_gen_enabled()
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+		&& !(sc->gfp_mask & POOL_USER_ALLOC_MASK)
+#endif
+	)
 		return;
 
 #if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
@@ -3166,7 +3170,7 @@ static bool can_age_anon_pages(struct pglist_data *pgdat,
 
 #ifdef CONFIG_LRU_GEN
 
-#if defined(CONFIG_LRU_GEN_ENABLED) && !defined(CONFIG_CONT_PTE_HUGEPAGE)
+#ifdef CONFIG_LRU_GEN_ENABLED
 DEFINE_STATIC_KEY_ARRAY_TRUE(lru_gen_caps, NR_LRU_GEN_CAPS);
 #define get_cap(cap)	static_branch_likely(&lru_gen_caps[cap])
 #else
@@ -3902,6 +3906,12 @@ static struct page *get_pfn_page(unsigned long pfn, struct mem_cgroup *memcg,
 		return NULL;
 
 	page = compound_head(pfn_to_page(pfn));
+
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+	if (ContPteCMAHugePageHead(page))
+		return NULL;
+#endif
+
 	if (page_to_nid(page) != pgdat->node_id)
 		return NULL;
 
@@ -5474,10 +5484,6 @@ static ssize_t store_enabled(struct kobject *kobj, struct kobj_attribute *attr,
 	int i;
 	unsigned int caps;
 
-#ifdef CONFIG_CONT_PTE_HUGEPAGE
-	return -EINVAL;
-#endif
-
 	if (tolower(*buf) == 'n')
 		caps = 0;
 	else if (tolower(*buf) == 'y')
@@ -5963,7 +5969,11 @@ static void shrink_lruvec(struct lruvec *lruvec, struct scan_control *sc)
 	bool proportional_reclaim;
 	struct blk_plug plug;
 
-	if (lru_gen_enabled()) {
+	if (lru_gen_enabled()
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+		&& !is_chp_lruvec(lruvec)
+#endif
+	) {
 		lru_gen_shrink_lruvec(lruvec, sc);
 		return;
 	}
@@ -7057,7 +7067,11 @@ static void kswapd_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	bool chp_reclaim = !!(sc->gfp_mask & POOL_USER_ALLOC_MASK);
 #endif
 
-	if (lru_gen_enabled()) {
+	if (lru_gen_enabled()
+#if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_CONT_PTE_HUGEPAGE_LRU
+		&& !chp_reclaim
+#endif
+	) {
 		lru_gen_age_node(pgdat, sc);
 		return;
 	}
