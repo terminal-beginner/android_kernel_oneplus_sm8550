@@ -4418,19 +4418,24 @@ static void walt_irq_work(struct irq_work *irq_work)
 	bool is_migration = false;
 	u32 wakeup_ctr_sum = 0;
 
-#if IS_ENABLED(CONFIG_OPLUS_FEATURE_GKI_CPUFREQ_BOUNCING)
-	struct walt_sched_cluster *cluster;
-	for_each_sched_cluster(cluster) {
-		int cpu = cpumask_first(&cluster->cpus);
-		struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
-
-		if (pol)
-			cb_update(pol, walt_sched_clock());
-	}
-#endif
-
 	if (irq_work == &walt_migration_irq_work)
 		is_migration = true;
+
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_GKI_CPUFREQ_BOUNCING)
+	/* Bouncing uses elapsed window samples, not migration IRQ frequency. */
+	if (!is_migration) {
+		struct walt_sched_cluster *cluster;
+		u64 now = walt_sched_clock();
+
+		for_each_sched_cluster(cluster) {
+			int cpu = cpumask_first(&cluster->cpus);
+			struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
+
+			if (pol)
+				cb_update(pol, now);
+		}
+	}
+#endif
 
 	cpumask_copy(&lock_cpus, cpu_possible_mask);
 
