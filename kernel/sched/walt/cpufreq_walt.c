@@ -440,13 +440,82 @@ static unsigned int choose_freq(struct waltgov_policy *wg_policy,
 	return freq;
 }
 
+/*
+ * The target-load vendor hook is global, not per cpufreq policy. Keep it
+ * registered until the last WALT policy stops, and publish only active
+ * governor data to its callback. The first related CPU is stable across
+ * CPU hotplug (unlike policy->cpu).
+ */
+static DEFINE_MUTEX(waltgov_tl_lock);
+static struct waltgov_policy __rcu *waltgov_tl_policies[NR_CPUS];
+static unsigned int waltgov_tl_users;
+
 void update_util_tl(void *data, unsigned long util, unsigned long freq,
 		unsigned long cap, unsigned long *max_util, struct cpufreq_policy *policy,
 		bool *need_freq_update)
 {
-	unsigned int tl = get_targetload(policy);
+	struct waltgov_policy *wg_policy;
+	unsigned int cpu, tl;
 
-	*max_util = *max_util * 100 / tl;
+	cpu = cpumask_first(policy->related_cpus);
+	if (cpu >= nr_cpu_ids)
+		return;
+
+	rcu_read_lock();
+	wg_policy = rcu_dereference(waltgov_tl_policies[cpu]);
+	/* cpufreq_get_policy() can have copied a policy before it stopped. */
+	if (wg_policy && wg_policy == policy->governor_data) {
+		tl = get_targetload(policy);
+		if (tl)
+			*max_util = *max_util * 100 / tl;
+	}
+	rcu_read_unlock();
+}
+
+static int waltgov_tl_start(struct waltgov_policy *wg_policy)
+{
+	unsigned int cpu = cpumask_first(wg_policy->policy->related_cpus);
+	int ret = 0;
+
+	if (cpu >= nr_cpu_ids)
+		return -EINVAL;
+
+	mutex_lock(&waltgov_tl_lock);
+	if (rcu_access_pointer(waltgov_tl_policies[cpu])) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	if (!waltgov_tl_users) {
+		ret = register_trace_android_vh_map_util_freq_new(update_util_tl,
+							       NULL);
+		if (ret)
+			goto out;
+	}
+
+	rcu_assign_pointer(waltgov_tl_policies[cpu], wg_policy);
+	waltgov_tl_users++;
+out:
+	mutex_unlock(&waltgov_tl_lock);
+	return ret;
+}
+
+static void waltgov_tl_stop(struct waltgov_policy *wg_policy)
+{
+	unsigned int cpu = cpumask_first(wg_policy->policy->related_cpus);
+
+	if (cpu >= nr_cpu_ids)
+		return;
+
+	mutex_lock(&waltgov_tl_lock);
+	if (rcu_access_pointer(waltgov_tl_policies[cpu]) == wg_policy) {
+		rcu_assign_pointer(waltgov_tl_policies[cpu], NULL);
+		if (!--waltgov_tl_users)
+			unregister_trace_android_vh_map_util_freq_new(update_util_tl,
+								     NULL);
+	}
+	mutex_unlock(&waltgov_tl_lock);
+	/* waltgov_stop() waits for in-flight RCU readers before exit. */
 }
 #endif /* CONFIG_OPLUS_FEATURE_SUGOV_TL */
 
@@ -1802,6 +1871,9 @@ static int waltgov_start(struct cpufreq_policy *policy)
 {
 	struct waltgov_policy *wg_policy = policy->governor_data;
 	unsigned int cpu;
+#ifdef CONFIG_OPLUS_FEATURE_SUGOV_TL
+	int ret;
+#endif
 
 	wg_policy->up_rate_delay_ns =
 		wg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
@@ -1826,7 +1898,9 @@ static int waltgov_start(struct cpufreq_policy *policy)
 	}
 
 #ifdef CONFIG_OPLUS_FEATURE_SUGOV_TL
-	register_trace_android_vh_map_util_freq_new(update_util_tl, NULL);
+	ret = waltgov_tl_start(wg_policy);
+	if (ret)
+		return ret;
 #endif
 
 	for_each_cpu(cpu, policy->cpus) {
@@ -1850,7 +1924,7 @@ static void waltgov_stop(struct cpufreq_policy *policy)
 		waltgov_remove_callback(cpu);
 
 #ifdef CONFIG_OPLUS_FEATURE_SUGOV_TL
-	unregister_trace_android_vh_map_util_freq_new(update_util_tl, NULL);
+	waltgov_tl_stop(wg_policy);
 #endif
 
 	synchronize_rcu();
