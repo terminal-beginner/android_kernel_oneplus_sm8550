@@ -808,13 +808,22 @@ static void bwmon_monitor_work(struct work_struct *work)
 
 static inline void bwmon_monitor_start(struct bw_hwmon *hw)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&list_lock, flags);
 	hw->last_update_ts = ktime_get();
 	hw->is_active = true;
+	spin_unlock_irqrestore(&list_lock, flags);
 }
 
 static inline void bwmon_monitor_stop(struct bw_hwmon *hw)
 {
+	unsigned long flags;
+
+	/* Serialize with tick-side queueing before draining pending work. */
+	spin_lock_irqsave(&list_lock, flags);
 	hw->is_active = false;
+	spin_unlock_irqrestore(&list_lock, flags);
 	cancel_work_sync(&hw->work);
 }
 
