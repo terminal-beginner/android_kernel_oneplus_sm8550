@@ -256,8 +256,9 @@ static ssize_t store_second_vote_limit(struct kobject *kobj,
 	node->cur_freqs[1].ib = val;
 	ret = qcom_dcvs_update_votes(dev_name(hw->dev), node->cur_freqs, 0x3,
 							hw->dcvs_path);
+	node->vote_pending = ret < 0;
 	if (ret < 0)
-		dev_err(hw->dev, "second vote update failed: %d\n", ret);
+		dev_err_ratelimited(hw->dev, "second vote update failed: %d\n", ret);
 unlock_out:
 	hw->second_vote_limit = val;
 	mutex_unlock(&node->update_lock);
@@ -796,13 +797,15 @@ static void bwmon_monitor_work(struct work_struct *work)
 
 	/* governor update and commit */
 	mutex_lock(&node->update_lock);
-	if (bwmon_update_cur_freq(node))
+	if (bwmon_update_cur_freq(node) || node->vote_pending) {
 		err = qcom_dcvs_update_votes(dev_name(hw->dev),
 					node->cur_freqs,
 					1 + (hw->second_vote_supported << 1),
 					hw->dcvs_path);
+		node->vote_pending = err < 0;
+	}
 	if (err < 0)
-		dev_err(hw->dev, "bwmon monitor update failed: %d\n", err);
+		dev_err_ratelimited(hw->dev, "bwmon monitor update failed: %d\n", err);
 	mutex_unlock(&node->update_lock);
 }
 
@@ -842,13 +845,15 @@ static int update_bw_hwmon(struct bw_hwmon *hw)
 
 	/* governor update and commit */
 	mutex_lock(&node->update_lock);
-	if (bwmon_update_cur_freq(node))
+	if (bwmon_update_cur_freq(node) || node->vote_pending) {
 		ret = qcom_dcvs_update_votes(dev_name(hw->dev),
 					node->cur_freqs,
 					1 + (hw->second_vote_supported << 1),
 					hw->dcvs_path);
+		node->vote_pending = ret < 0;
+	}
 	if (ret < 0)
-		dev_err(hw->dev, "bwmon irq update failed: %d\n", ret);
+		dev_err_ratelimited(hw->dev, "bwmon irq update failed: %d\n", ret);
 	mutex_unlock(&node->update_lock);
 
 	bwmon_monitor_start(hw);

@@ -151,6 +151,7 @@ struct memlat_group {
 	enum dcvs_path_type		threadlat_path_type;
 	bool				cpucp_enabled;
 	u32				sampling_cur_freq;
+	bool				sampling_vote_pending;
 	u32				adaptive_cur_freq;
 	u32				adaptive_high_freq;
 	u32				adaptive_low_freq;
@@ -1190,19 +1191,26 @@ static void memlat_update_work(struct work_struct *work)
 
 	for (grp = 0; grp < MAX_MEMLAT_GRPS; grp++) {
 		memlat_grp = memlat_data->groups[grp];
-		if (!memlat_grp || memlat_grp->sampling_cur_freq == max_freqs[grp] ||
+		if (!memlat_grp ||
+		    (memlat_grp->sampling_cur_freq == max_freqs[grp] &&
+		     !memlat_grp->sampling_vote_pending) ||
 		    memlat_grp->sampling_path_type == NUM_DCVS_PATHS)
 			continue;
-		memlat_grp->sampling_cur_freq = max_freqs[grp];
-		if (memlat_grp->fp_voting_enabled)
+		if (memlat_grp->fp_voting_enabled) {
+			memlat_grp->sampling_cur_freq = max_freqs[grp];
 			continue;
+		}
 		new_freq.ib = max_freqs[grp];
 		new_freq.ab = 0;
 		new_freq.hw_type = grp;
 		ret = qcom_dcvs_update_votes(dev_name(memlat_grp->dev),
 				&new_freq, 1, memlat_grp->sampling_path_type);
+		/* DCVS may retain the new voter request even if the commit fails. */
+		memlat_grp->sampling_vote_pending = ret < 0;
 		if (ret < 0)
-			dev_err(memlat_grp->dev, "qcom dcvs err: %d\n", ret);
+			dev_err_ratelimited(memlat_grp->dev, "qcom dcvs err: %d\n", ret);
+		else
+			memlat_grp->sampling_cur_freq = max_freqs[grp];
 	}
 }
 

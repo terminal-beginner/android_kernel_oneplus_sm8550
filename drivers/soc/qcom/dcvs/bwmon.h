@@ -106,6 +106,7 @@ struct hwmon_node {
 	u32			min_freq;
 	u32			max_freq;
 	struct dcvs_freq	cur_freqs[2];
+	bool			vote_pending;
 	u32			window_ms;
 	unsigned int		guard_band_mbps;
 	unsigned int		decay_rate;
