@@ -55,19 +55,18 @@ static int cpufreq_cdev_set_state(struct thermal_cooling_device *cdev,
 
 	if (state > cdev_data->max_state)
 		return -EINVAL;
+	if (!freq_qos_request_active(&cdev_data->qos_max_freq_req))
+		return -ENODEV;
 	if (state == cdev_data->cur_state)
 		return 0;
 
-	if (freq_qos_request_active(&cdev_data->qos_max_freq_req)) {
-		freq = state_to_cpufreq(cdev_data, state);
-		pr_debug("cdev:%s Limit:%u\n", cdev->type, freq);
-		ret = freq_qos_update_request(&cdev_data->qos_max_freq_req,
-						freq);
-		if (ret < 0) {
-			pr_err("Error placing qos request:%u. cdev:%s err:%d\n",
-				freq, cdev->type, ret);
-			return ret;
-		}
+	freq = state_to_cpufreq(cdev_data, state);
+	pr_debug("cdev:%s Limit:%u\n", cdev->type, freq);
+	ret = freq_qos_update_request(&cdev_data->qos_max_freq_req, freq);
+	if (ret < 0) {
+		pr_err("Error placing qos request:%u. cdev:%s err:%d\n",
+		       freq, cdev->type, ret);
+		return ret;
 	}
 	cdev_data->cur_state = state;
 
@@ -103,11 +102,14 @@ static void cpufreq_cdev_register(struct work_struct *work)
 	struct cpufreq_cdev_device *cdev_data = container_of(work,
 			struct cpufreq_cdev_device, register_work.work);
 	struct cpufreq_policy *policy = NULL;
-	int freq_count = 0, i;
+	int freq_count = 0, i, ret;
+
+	if (cdev_data->cdev)
+		return;
 
 	policy = cpufreq_cpu_get(cdev_data->cpu);
 	if (!policy) {
-		if (--cdev_data->retry_cnt)
+		if (cdev_data->retry_cnt > 0 && --cdev_data->retry_cnt)
 			queue_delayed_work(system_highpri_wq,
 						&cdev_data->register_work,
 						RETRY_DELAY);
@@ -143,9 +145,14 @@ static void cpufreq_cdev_register(struct work_struct *work)
 	cdev_data->policy = policy;
 	cdev_data->max_state = freq_count;
 	cdev_data->cur_state = 0;
-	freq_qos_add_request(&policy->constraints,
+	ret = freq_qos_add_request(&policy->constraints,
 			   &cdev_data->qos_max_freq_req, FREQ_QOS_MAX,
 			   state_to_cpufreq(cdev_data, 0));
+	if (ret < 0) {
+		pr_err("Failed to register CPU%d cooling QoS: %d\n",
+		       cdev_data->cpu, ret);
+		goto error_exit;
+	}
 	cdev_data->cdev = thermal_cooling_device_register(cdev_data->cdev_name,
 						cdev_data, &cpufreq_cdev_ops);
 	if (IS_ERR(cdev_data->cdev)) {
@@ -163,6 +170,11 @@ error_exit:
 	if (cdev_data->cdev)
 		cdev_data->cdev = NULL;
 	kfree(cdev_data->freq_table);
+	cdev_data->freq_table = NULL;
+	cdev_data->policy = NULL;
+	if (cdev_data->retry_cnt > 0 && --cdev_data->retry_cnt)
+		queue_delayed_work(system_highpri_wq, &cdev_data->register_work,
+				   RETRY_DELAY);
 }
 
 static int cpufreq_cdev_hp_online(unsigned int online_cpu)
@@ -234,14 +246,16 @@ static int cpufreq_cdev_probe(struct platform_device *pdev)
 
 static int cpufreq_cdev_remove(struct platform_device *pdev)
 {
-	struct cpufreq_cdev_device *cdev_data;
+	struct cpufreq_cdev_device *cdev_data, *tmp;
 
-	mutex_lock(&qti_cpufreq_cdev_lock);
 	if (cpu_hp_online) {
 		cpuhp_remove_state_nocalls(cpu_hp_online);
 		cpu_hp_online = 0;
 	}
-	list_for_each_entry(cdev_data, &qti_cpufreq_cdev_list, node) {
+	mutex_lock(&qti_cpufreq_cdev_lock);
+	list_for_each_entry_safe(cdev_data, tmp, &qti_cpufreq_cdev_list, node) {
+		cancel_delayed_work_sync(&cdev_data->register_work);
+		list_del(&cdev_data->node);
 		if (!cdev_data->cdev)
 			continue;
 		thermal_cooling_device_unregister(cdev_data->cdev);
