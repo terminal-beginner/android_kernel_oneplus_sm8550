@@ -4186,17 +4186,17 @@ static int arm_smmu_pm_prepare(struct device *dev)
 	 * rpm_suspend is in progress and prepare is the one incrementing this counter.
 	 * Now pm runtime put sync suspend will complete the rpm suspend and system
 	 * suspend will resume later and complete.
-	 * in case if runtime still not suspended after sync suspend also then will
-	 * retry with EGAIN by incrementing the usage count to avoid the under flow.
+	 * Restore the PM core's prepare reference on both success and failure:
+	 * device_complete() (or failed prepare cleanup) will put it later.
 	 */
 	if (pm_runtime_suspended(dev))
 		return 0;
 
 	if (atomic_read(&dev->power.usage_count) == 1) {
 		ret = pm_runtime_put_sync_suspend(dev);
-		if (ret < 0) {
-			dev_err(dev, "sync supend failed to suspend the rpm\n");
-			pm_runtime_get_noresume(dev);
+		pm_runtime_get_noresume(dev);
+		if (ret < 0 || !pm_runtime_suspended(dev)) {
+			dev_dbg(dev, "GPU SMMU runtime suspend incomplete: %d\n", ret);
 			return -EAGAIN;
 		}
 	}
