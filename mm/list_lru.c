@@ -534,6 +534,12 @@ static void memcg_drain_list_lru_node(struct list_lru *lru, int nid,
 	spin_lock_irq(&nlru->lock);
 
 	src = list_lru_from_memcg_idx(nlru, src_idx);
+	/*
+	 * Keep the node lock: on 5.15 it serializes reparenting against
+	 * racing list_lru_add(). Empty source lists need no destination.
+	 */
+	if (!src->nr_items && list_empty(&src->list))
+		goto unlock;
 	dst = list_lru_from_memcg_idx(nlru, dst_idx);
 
 	list_splice_init(&src->list, &dst->list);
@@ -544,6 +550,7 @@ static void memcg_drain_list_lru_node(struct list_lru *lru, int nid,
 		src->nr_items = 0;
 	}
 
+unlock:
 	spin_unlock_irq(&nlru->lock);
 }
 

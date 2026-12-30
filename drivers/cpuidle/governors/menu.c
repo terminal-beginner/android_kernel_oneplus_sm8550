@@ -25,6 +25,7 @@
 #define RESOLUTION 1024
 #define DECAY 8
 #define MAX_INTERESTING (50000 * NSEC_PER_USEC)
+#define RESIDENCY_THRESHOLD_NS (15 * NSEC_PER_USEC)
 
 /*
  * Concepts and ideas behind the menu governor
@@ -174,11 +175,10 @@ static void menu_update(struct cpuidle_driver *drv, struct cpuidle_device *dev);
  * of points is below a threshold. If it is... then use the
  * average of these 8 points as the estimated value.
  */
-static unsigned int get_typical_interval(struct menu_device *data,
-					 unsigned int predicted_us)
+static unsigned int get_typical_interval(struct menu_device *data)
 {
 	int i, divisor;
-	unsigned int min, max, thresh, avg;
+	unsigned int max, thresh, avg;
 	uint64_t sum, variance;
 
 	thresh = INT_MAX; /* Discard outliers above this value */
@@ -186,7 +186,6 @@ static unsigned int get_typical_interval(struct menu_device *data,
 again:
 
 	/* First calculate the average of past intervals */
-	min = UINT_MAX;
 	max = 0;
 	sum = 0;
 	divisor = 0;
@@ -197,17 +196,11 @@ again:
 			divisor++;
 			if (value > max)
 				max = value;
-
-			if (value < min)
-				min = value;
 		}
 	}
 
-	/*
-	 * If the result of the computation is going to be discarded anyway,
-	 * avoid the computation altogether.
-	 */
-	if (min >= predicted_us)
+	/* No valid nonzero history: let the timer drive the prediction. */
+	if (!max)
 		return UINT_MAX;
 
 	if (divisor == INTERVALS)
@@ -283,7 +276,6 @@ static int menu_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 {
 	struct menu_device *data = this_cpu_ptr(&menu_devices);
 	s64 latency_req = cpuidle_governor_latency_req(dev->cpu);
-	unsigned int predicted_us;
 	u64 predicted_ns;
 	u64 interactivity_req;
 	unsigned int nr_iowaiters;
@@ -303,52 +295,64 @@ static int menu_select(struct cpuidle_driver *drv, struct cpuidle_device *dev,
 		menu_update_intervals(data, UINT_MAX);
 	}
 
-	/* determine the expected residency time, round up */
-	delta = tick_nohz_get_sleep_length(&delta_tick);
-	if (unlikely(delta < 0)) {
-		delta = 0;
-		delta_tick = 0;
-	}
-	data->next_timer_ns = delta;
-
 	nr_iowaiters = nr_iowait_cpu(dev->cpu);
-	data->bucket = which_bucket(data->next_timer_ns, nr_iowaiters);
 
-	if (!dev->states_usage[0].disable &&
-	    (latency_req == 0 ||
-	     data->next_timer_ns < drv->states[1].target_residency_ns ||
-	     latency_req < drv->states[1].exit_latency_ns)) {
+	/* Avoid querying the timer for a reliably predicted very short idle. */
+	predicted_ns = (u64)get_typical_interval(data) * NSEC_PER_USEC;
+	if (predicted_ns > RESIDENCY_THRESHOLD_NS || tick_nohz_tick_stopped() ||
+	    dev->states_usage[0].disable ||
+	    (drv->states[0].flags & CPUIDLE_FLAG_POLLING)) {
+		u64 timer_ns;
+
+		delta = tick_nohz_get_sleep_length(&delta_tick);
+		if (unlikely(delta < 0)) {
+			delta = 0;
+			delta_tick = 0;
+		}
+		data->next_timer_ns = delta;
+		data->bucket = which_bucket(data->next_timer_ns, nr_iowaiters);
+
+		/* Fast path for realistic idle durations, safe math otherwise. */
+		if (likely(data->next_timer_ns <= (u64)UINT_MAX * NSEC_PER_USEC)) {
+			timer_ns = div_u64(data->next_timer_ns *
+					   data->correction_factor[data->bucket] +
+					   (RESOLUTION * DECAY * NSEC_PER_USEC) / 2,
+					   RESOLUTION * DECAY * NSEC_PER_USEC);
+			timer_ns *= NSEC_PER_USEC;
+		} else {
+			timer_ns = mul_u64_u32_div(data->next_timer_ns,
+						  data->correction_factor[data->bucket],
+						  RESOLUTION * DECAY);
+			timer_ns = div_u64(timer_ns + NSEC_PER_USEC / 2,
+					   NSEC_PER_USEC) * NSEC_PER_USEC;
+		}
+		predicted_ns = min(timer_ns, predicted_ns);
+
 		/*
-		 * In this case state[0] will be used no matter what, so return
-		 * it right away and keep the tick running if state[0] is a
-		 * polling one.
+		 * Always check timers when the tick is stopped, so a short
+		 * prediction cannot leave a CPU in a shallow state indefinitely.
 		 */
+		if (tick_nohz_tick_stopped() && predicted_ns < TICK_NSEC)
+			predicted_ns = data->next_timer_ns;
+	} else {
+		/* No timer estimate available: keep the tick for short idles. */
+		data->next_timer_ns = KTIME_MAX;
+		delta_tick = TICK_NSEC / 2;
+		data->bucket = which_bucket(KTIME_MAX, nr_iowaiters);
+	}
+
+	if (drv->state_count <= 1 ||
+	    (!dev->states_usage[0].disable &&
+	     (latency_req == 0 ||
+	      data->next_timer_ns < drv->states[1].target_residency_ns ||
+	      latency_req < drv->states[1].exit_latency_ns))) {
 		*stop_tick = !(drv->states[0].flags & CPUIDLE_FLAG_POLLING);
+		if (predicted_ns < TICK_NSEC && !tick_nohz_tick_stopped())
+			*stop_tick = false;
 		return 0;
 	}
 
-	/* Round up the result for half microseconds. */
-	predicted_us = div_u64(data->next_timer_ns *
-			       data->correction_factor[data->bucket] +
-			       (RESOLUTION * DECAY * NSEC_PER_USEC) / 2,
-			       RESOLUTION * DECAY * NSEC_PER_USEC);
-	/* Use the lowest expected idle interval to pick the idle state. */
-	predicted_ns = (u64)min(predicted_us,
-				get_typical_interval(data, predicted_us)) *
-				NSEC_PER_USEC;
-
-	if (tick_nohz_tick_stopped()) {
-		/*
-		 * If the tick is already stopped, the cost of possible short
-		 * idle duration misprediction is much higher, because the CPU
-		 * may be stuck in a shallow idle state for a long time as a
-		 * result of it.  In that case say we might mispredict and use
-		 * the known time till the closest timer event for the idle
-		 * state selection.
-		 */
-		if (predicted_ns < TICK_NSEC)
-			predicted_ns = data->next_timer_ns;
-	} else {
+	if (!tick_nohz_tick_stopped()) {
 		/*
 		 * Use the performance multiplier and the user-configurable
 		 * latency_req to determine the maximum exit latency.
@@ -530,6 +534,10 @@ static void menu_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 	if (measured_ns > data->next_timer_ns)
 		measured_ns = data->next_timer_ns;
 
+	/* Do not train the timer correction factor without a finite timer. */
+	if (data->next_timer_ns == KTIME_MAX)
+		goto update_intervals;
+
 	/* Update our correction ratio */
 	new_factor = data->correction_factor[data->bucket];
 	new_factor -= new_factor / DECAY;
@@ -555,7 +563,8 @@ static void menu_update(struct cpuidle_driver *drv, struct cpuidle_device *dev)
 
 	data->correction_factor[data->bucket] = new_factor;
 
-	menu_update_intervals(data, ktime_to_us(measured_ns));
+update_intervals:
+	menu_update_intervals(data, min_t(u64, ktime_to_us(measured_ns), UINT_MAX));
 }
 
 /**
