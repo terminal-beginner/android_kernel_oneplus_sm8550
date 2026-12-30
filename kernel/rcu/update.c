@@ -59,7 +59,9 @@ EXPORT_TRACEPOINT_SYMBOL_GPL(rcu_stall_warning);
 #ifndef CONFIG_TINY_RCU
 module_param(rcu_expedited, int, 0);
 module_param(rcu_normal, int, 0);
-static int rcu_normal_after_boot = IS_ENABLED(CONFIG_PREEMPT_RT);
+/* Keep expedited boot GPs, but avoid unnecessary IPIs after ARM64 boot. */
+static int rcu_normal_after_boot = IS_ENABLED(CONFIG_ARM64) ||
+				   IS_ENABLED(CONFIG_PREEMPT_RT);
 #ifndef CONFIG_PREEMPT_RT
 module_param(rcu_normal_after_boot, int, 0);
 #endif

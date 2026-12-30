@@ -902,10 +902,30 @@ unlock:
 	return 0;
 }
 
+/* Drop references together so the page allocator can batch PCP freeing. */
+static noinline void free_zspage_pages(struct page *page)
+{
+	struct page *pages[ZS_MAX_PAGES_PER_ZSPAGE];
+	unsigned int nr = 0;
+
+	do {
+		struct page *next = get_next_page(page);
+
+		VM_BUG_ON_PAGE(!PageLocked(page), page);
+		reset_page(page);
+		unlock_page(page);
+		dec_zone_page_state(page, NR_ZSPAGES);
+		pages[nr++] = page;
+		page = next;
+	} while (page);
+
+	release_pages(pages, nr);
+}
+
 static void __free_zspage(struct zs_pool *pool, struct size_class *class,
 				struct zspage *zspage)
 {
-	struct page *page, *next;
+	struct page *page;
 	enum fullness_group fg;
 	unsigned int class_idx;
 
@@ -916,16 +936,16 @@ static void __free_zspage(struct zs_pool *pool, struct size_class *class,
 	VM_BUG_ON(get_zspage_inuse(zspage));
 	VM_BUG_ON(fg != ZS_EMPTY);
 
-	next = page = get_first_page(zspage);
-	do {
+	page = get_first_page(zspage);
+	if (get_next_page(page)) {
+		free_zspage_pages(page);
+	} else {
 		VM_BUG_ON_PAGE(!PageLocked(page), page);
-		next = get_next_page(page);
 		reset_page(page);
 		unlock_page(page);
 		dec_zone_page_state(page, NR_ZSPAGES);
 		put_page(page);
-		page = next;
-	} while (page != NULL);
+	}
 
 	cache_free_zspage(pool, zspage);
 

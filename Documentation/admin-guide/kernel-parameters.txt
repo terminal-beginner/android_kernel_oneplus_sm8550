@@ -4971,6 +4971,9 @@
 			only normal grace-period primitives.  No effect
 			on CONFIG_TINY_RCU kernels.
 
+			Defaults to one on ARM64; non-RT kernels can
+			override it with rcupdate.rcu_normal_after_boot=0.
+
 			But note that CONFIG_PREEMPT_RT=y kernels enables
 			this kernel boot parameter, forcibly setting
 			it to the value one, that is, converting any
