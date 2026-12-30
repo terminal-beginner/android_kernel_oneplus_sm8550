@@ -3103,32 +3103,35 @@ __always_inline struct obj_cgroup *get_obj_cgroup_from_current(void)
 static int memcg_alloc_cache_id(void)
 {
 	int id, size;
-	int err;
+	int err = 0;
 
 	id = ida_simple_get(&memcg_cache_ida,
 			    0, MEMCG_CACHES_MAX_SIZE, GFP_KERNEL);
 	if (id < 0)
 		return id;
 
-	if (id < memcg_nr_cache_ids)
+#ifndef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+	if (id < READ_ONCE(memcg_nr_cache_ids))
 		return id;
+#endif
 
 	/*
-	 * There's no space for the new id in memcg_caches arrays,
-	 * so we have to grow them.
+	 * Serialize table growth and active-ID changes with list-LRU
+	 * initialization/destruction. Recheck capacity after taking the lock:
+	 * a concurrent cgroup creation may already have enlarged it.
 	 */
 	down_write(&memcg_cache_ids_sem);
-
-	size = 2 * (id + 1);
-	if (size < MEMCG_CACHES_MIN_SIZE)
-		size = MEMCG_CACHES_MIN_SIZE;
-	else if (size > MEMCG_CACHES_MAX_SIZE)
-		size = MEMCG_CACHES_MAX_SIZE;
-
-	err = memcg_update_all_list_lrus(size);
+	if (id >= memcg_nr_cache_ids) {
+		size = clamp_t(int, 2 * (id + 1), MEMCG_CACHES_MIN_SIZE,
+			     MEMCG_CACHES_MAX_SIZE);
+		err = memcg_update_all_list_lrus(size);
+		if (!err)
+			memcg_nr_cache_ids = size;
+	}
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
 	if (!err)
-		memcg_nr_cache_ids = size;
-
+		err = memcg_list_lru_activate(id);
+#endif
 	up_write(&memcg_cache_ids_sem);
 
 	if (err) {
@@ -3140,7 +3143,14 @@ static int memcg_alloc_cache_id(void)
 
 static void memcg_free_cache_id(int id)
 {
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+	down_write(&memcg_cache_ids_sem);
+	if (memcg_list_lru_deactivate(id))
+		ida_simple_remove(&memcg_cache_ida, id);
+	up_write(&memcg_cache_ids_sem);
+#else
 	ida_simple_remove(&memcg_cache_ida, id);
+#endif
 }
 
 /*
@@ -3834,7 +3844,11 @@ static int memcg_online_kmem(struct mem_cgroup *memcg)
 
 	static_branch_enable(&memcg_kmem_enabled_key);
 
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+	smp_store_release(&memcg->kmemcg_id, memcg_id);
+#else
 	memcg->kmemcg_id = memcg_id;
+#endif
 	memcg->kmem_state = KMEM_ONLINE;
 
 	return 0;

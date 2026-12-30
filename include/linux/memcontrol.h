@@ -1848,7 +1848,11 @@ static inline void memcg_kmem_uncharge_page(struct page *page, int order)
  */
 static inline int memcg_cache_id(struct mem_cgroup *memcg)
 {
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+	return memcg ? smp_load_acquire(&memcg->kmemcg_id) : -1;
+#else
 	return memcg ? memcg->kmemcg_id : -1;
+#endif
 }
 
 struct mem_cgroup *mem_cgroup_from_obj(void *p);

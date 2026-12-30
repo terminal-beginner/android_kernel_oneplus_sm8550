@@ -1521,7 +1521,89 @@ out:
 }
 
 /*
- * @arg: enum ttu_flags will be passed to this argument
+ * Scope ARM64 deferral to one locked page, rather than the entire
+ * reclaim list. No vendor-facing task/mm fields are needed.
+ */
+struct rmap_unmap_ctx {
+	enum ttu_flags flags;
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+	bool eligible;
+	bool pending;
+#endif
+};
+
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+/*
+ * Used solely as a conservative indication that some reclaim TLBIs
+ * may still be in flight. A racing PTE operation must invalidate its
+ * mm, not merely execute a DSB on the remote CPU. False positives are
+ * harmless. Increment before clearing a PTE while holding its PTL and
+ * decrement only after completing all of this scope's TLBIs.
+ */
+static atomic_t arm64_reclaim_tlb_active = ATOMIC_INIT(0);
+
+void flush_tlb_batched_pending(struct mm_struct *mm)
+{
+	if (atomic_read(&arm64_reclaim_tlb_active))
+		flush_tlb_mm(mm);
+}
+
+static bool arm64_reclaim_tlb_eligible(struct page *page, enum ttu_flags flags)
+{
+	if (!(flags & TTU_BATCH_FLUSH) || !PageLocked(page) ||
+	    !PageAnon(page) || !PageSwapBacked(page) || !PageSwapCache(page) ||
+	    PageCompound(page) || PageKsm(page) || PageHWPoison(page) ||
+	    page_mapcount(page) < 2 ||
+	    trace_android_vh_try_to_unmap_one_enabled())
+		return false;
+#ifdef CONFIG_CONT_PTE_HUGEPAGE
+	if (ContPteHugePageHead(page))
+		return false;
+#endif
+#ifdef CONFIG_ARM64_WORKAROUND_REPEAT_TLBI
+	if (cpus_have_const_cap(ARM64_WORKAROUND_REPEAT_TLBI))
+		return false;
+#endif
+	return true;
+}
+
+static bool arm64_reclaim_tlb_defer(struct rmap_unmap_ctx *ctx,
+				    struct vm_area_struct *vma, pte_t pte)
+{
+	if (!ctx->eligible || mm_has_notifiers(vma->vm_mm) ||
+	    userfaultfd_armed(vma) || pte_unused(pte) || pte_cont(pte) ||
+	    !pte_valid(pte) || pte_special(pte))
+		return false;
+
+	if (!ctx->pending) {
+		atomic_inc(&arm64_reclaim_tlb_active);
+		/* Publish the active scope before clearing the PTE. */
+		smp_mb__after_atomic();
+		ctx->pending = true;
+	}
+	return true;
+}
+
+static void arm64_reclaim_tlb_finish(struct rmap_unmap_ctx *ctx)
+{
+	if (!ctx->pending)
+		return;
+
+	/*
+	 * Use the tree's normal architectural completion helper, including
+	 * any platform-required synchronization, rather than a bare DSB.
+	 * The arm64 context switch also completes pending TLB maintenance
+	 * if this thread migrates while walking the reverse maps.
+	 */
+	__tlbi_sync_s1ish();
+	smp_mb__before_atomic();
+	atomic_dec(&arm64_reclaim_tlb_active);
+	ctx->pending = false;
+}
+#endif
+
+/*
+ * @arg: rmap_unmap_ctx for this reverse-map walk.
  */
 static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 		     unsigned long address, void *arg)
@@ -1536,7 +1618,8 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 	struct page *subpage;
 	bool ret = true;
 	struct mmu_notifier_range range;
-	enum ttu_flags flags = (enum ttu_flags)(long)arg;
+	struct rmap_unmap_ctx *ctx = arg;
+	enum ttu_flags flags = ctx->flags;
 #if defined(CONFIG_CONT_PTE_HUGEPAGE) && CONFIG_MAPPED_WALK_MIDDLE_CONT_PTE_DEBUG
 	unsigned long ori_addr = address;
 #endif
@@ -1586,6 +1669,10 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 		adjust_range_if_pmd_sharing_possible(vma, &range.start,
 						     &range.end);
 	}
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+	if (mm_has_notifiers(mm))
+		arm64_reclaim_tlb_finish(ctx);
+#endif
 	mmu_notifier_invalidate_range_start(&range);
 
 	while (page_vma_mapped_walk(&pvmw)) {
@@ -1685,6 +1772,12 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 
 		/* Nuke the page table entry. */
 		flush_cache_page(vma, address, pte_pfn(*pvmw.pte));
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+		if (arm64_reclaim_tlb_defer(ctx, vma, *pvmw.pte)) {
+			pteval = ptep_get_and_clear(mm, address, pvmw.pte);
+			flush_tlb_page_nosync(vma, address);
+		} else
+#endif
 		if (should_defer_flush(mm, flags)) {
 			/*
 			 * We clear the PTE but do not flush so potentially
@@ -1717,6 +1810,9 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 						     vma_mmu_pagesize(vma));
 			} else {
 				dec_mm_counter(mm, mm_counter(page));
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+				arm64_reclaim_tlb_finish(ctx);
+#endif
 				set_pte_at(mm, address, pvmw.pte, pteval);
 			}
 
@@ -1824,6 +1920,9 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 				 * If the page was redirtied, it cannot be
 				 * discarded. Remap the page to page table.
 				 */
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+				arm64_reclaim_tlb_finish(ctx);
+#endif
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				SetPageSwapBacked(page);
 				ret = false;
@@ -1832,12 +1931,18 @@ static bool try_to_unmap_one(struct page *page, struct vm_area_struct *vma,
 			}
 
 			if (swap_duplicate(entry) < 0) {
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+				arm64_reclaim_tlb_finish(ctx);
+#endif
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);
 				break;
 			}
 			if (arch_unmap_one(mm, vma, address, pteval) < 0) {
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+				arm64_reclaim_tlb_finish(ctx);
+#endif
 				set_pte_at(mm, address, pvmw.pte, pteval);
 				ret = false;
 				page_vma_mapped_walk_done(&pvmw);
@@ -1885,6 +1990,10 @@ discard:
 		put_page(page);
 	}
 
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+	if (mm_has_notifiers(mm) || trace_android_vh_try_to_unmap_one_enabled())
+		arm64_reclaim_tlb_finish(ctx);
+#endif
 	mmu_notifier_invalidate_range_end(&range);
 	trace_android_vh_try_to_unmap_one(vma, page, address, ret);
 
@@ -1914,9 +2023,15 @@ static int page_not_mapped(struct page *page)
  */
 void try_to_unmap(struct page *page, enum ttu_flags flags)
 {
+	struct rmap_unmap_ctx ctx = {
+		.flags = flags,
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+		.eligible = arm64_reclaim_tlb_eligible(page, flags),
+#endif
+	};
 	struct rmap_walk_control rwc = {
 		.rmap_one = try_to_unmap_one,
-		.arg = (void *)flags,
+		.arg = &ctx,
 		.done = page_not_mapped,
 		.anon_lock = page_lock_anon_vma_read,
 	};
@@ -1925,6 +2040,10 @@ void try_to_unmap(struct page *page, enum ttu_flags flags)
 		rmap_walk_locked(page, &rwc);
 	else
 		rmap_walk(page, &rwc);
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+	/* The caller still owns the page lock; no IO/free can begin yet. */
+	arm64_reclaim_tlb_finish(&ctx);
+#endif
 }
 
 /*

@@ -634,6 +634,11 @@ unsigned int reclaim_clean_pages_from_list(struct zone *zone,
 #endif
 #define ALLOC_KSWAPD		0x800 /* allow waking of kswapd, __GFP_KSWAPD_RECLAIM set */
 
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+int memcg_list_lru_activate(int id);
+bool memcg_list_lru_deactivate(int id);
+#endif
+
 enum ttu_flags;
 struct tlbflush_unmap_batch;
 
@@ -655,9 +660,13 @@ static inline void try_to_unmap_flush(void)
 static inline void try_to_unmap_flush_dirty(void)
 {
 }
+#ifdef CONFIG_ARM64_RECLAIM_TLB_BATCH
+void flush_tlb_batched_pending(struct mm_struct *mm);
+#else
 static inline void flush_tlb_batched_pending(struct mm_struct *mm)
 {
 }
+#endif
 #endif /* CONFIG_ARCH_WANT_BATCHED_UNMAP_TLB_FLUSH */
 
 extern const struct trace_print_flags pageflag_names[];

@@ -13,10 +13,41 @@
 #include <linux/mutex.h>
 #include <linux/memcontrol.h>
 #include "slab.h"
+#include "internal.h"
 
 #ifdef CONFIG_MEMCG_KMEM
 static LIST_HEAD(list_lrus);
 static DEFINE_MUTEX(list_lrus_mutex);
+
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+/*
+ * A slot's table owns one reference. A walker may drop the node lock
+ * from its callback; its additional reference keeps the old slot alive
+ * across memcg reparenting, including reuse of the numeric ID.
+ * Count-only readers hold RCU instead.
+ */
+struct list_lru_memcg_slot {
+	struct list_lru_one lru;
+	refcount_t refs;
+	struct rcu_head rcu;
+};
+
+/* Serialized by memcg_cache_ids_sem; list initialization takes it read. */
+static DECLARE_BITMAP(list_lru_active_ids, MEM_CGROUP_ID_MAX);
+
+static struct list_lru_memcg_slot *lru_slot(struct list_lru_one *l)
+{
+	return container_of(l, struct list_lru_memcg_slot, lru);
+}
+
+static void lru_slot_put(struct list_lru_one *l)
+{
+	struct list_lru_memcg_slot *slot = lru_slot(l);
+
+	if (refcount_dec_and_test(&slot->refs))
+		kfree_rcu(slot, rcu);
+}
+#endif
 
 static void list_lru_register(struct list_lru *lru)
 {
@@ -52,8 +83,13 @@ list_lru_from_memcg_idx(struct list_lru_node *nlru, int idx)
 	 */
 	memcg_lrus = rcu_dereference_check(nlru->memcg_lrus,
 					   lockdep_is_held(&nlru->lock));
-	if (memcg_lrus && idx >= 0)
+	if (memcg_lrus && idx >= 0) {
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+		return rcu_dereference_raw(memcg_lrus->lru[idx]);
+#else
 		return memcg_lrus->lru[idx];
+#endif
+	}
 	return &nlru->lru;
 }
 
@@ -180,7 +216,7 @@ unsigned long list_lru_count_one(struct list_lru *lru,
 
 	rcu_read_lock();
 	l = list_lru_from_memcg_idx(nlru, memcg_cache_id(memcg));
-	count = READ_ONCE(l->nr_items);
+	count = l ? READ_ONCE(l->nr_items) : 0;
 	rcu_read_unlock();
 
 	/* Reparenting may temporarily leave a negative item count. */
@@ -208,6 +244,12 @@ __list_lru_walk_one(struct list_lru_node *nlru, int memcg_idx,
 	unsigned long isolated = 0;
 
 	l = list_lru_from_memcg_idx(nlru, memcg_idx);
+	if (!l)
+		return 0;
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+	if (l != &nlru->lru)
+		refcount_inc(&lru_slot(l)->refs);
+#endif
 restart:
 	list_for_each_safe(item, n, &l->list) {
 		enum lru_status ret;
@@ -252,6 +294,10 @@ restart:
 			BUG();
 		}
 	}
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+	if (l != &nlru->lru)
+		lru_slot_put(l);
+#endif
 	return isolated;
 }
 
@@ -320,6 +366,52 @@ static void init_one_lru(struct list_lru_one *l)
 }
 
 #ifdef CONFIG_MEMCG_KMEM
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+static struct list_lru_one *lru_slot_alloc(void)
+{
+	struct list_lru_memcg_slot *slot;
+
+	slot = kmalloc(sizeof(*slot), GFP_KERNEL);
+	if (!slot)
+		return NULL;
+	refcount_set(&slot->refs, 1);
+	init_one_lru(&slot->lru);
+	return &slot->lru;
+}
+
+/* Used only before publication, on failed growth, or after LRU teardown. */
+static void __memcg_destroy_list_lru_node(struct list_lru_memcg *memcg_lrus,
+					  int begin, int end)
+{
+	int i;
+
+	for (i = begin; i < end; i++) {
+		struct list_lru_one *l = memcg_lrus->lru[i];
+
+		if (l)
+			lru_slot_put(l);
+	}
+}
+
+static int __memcg_init_list_lru_node(struct list_lru_memcg *memcg_lrus,
+				      int begin, int end)
+{
+	int i;
+
+	memset(&memcg_lrus->lru[begin], 0,
+	       (end - begin) * sizeof(memcg_lrus->lru[0]));
+	for (i = begin; i < end; i++) {
+		if (!test_bit(i, list_lru_active_ids))
+			continue;
+		memcg_lrus->lru[i] = lru_slot_alloc();
+		if (!memcg_lrus->lru[i]) {
+			__memcg_destroy_list_lru_node(memcg_lrus, begin, i);
+			return -ENOMEM;
+		}
+	}
+	return 0;
+}
+#else
 /*
  * Keep the existing per-node pointer table and all public list_lru layouts.
  * Allocate the entries for one table growth in a compact block instead of
@@ -372,6 +464,7 @@ static int __memcg_init_list_lru_node(struct list_lru_memcg *memcg_lrus,
 	}
 	return 0;
 }
+#endif /* CONFIG_LIST_LRU_DYNAMIC_MEMCG */
 
 static int memcg_init_list_lru_node(struct list_lru_node *nlru)
 {
@@ -544,6 +637,108 @@ fail:
 	goto out;
 }
 
+#ifdef CONFIG_LIST_LRU_DYNAMIC_MEMCG
+/* The caller holds memcg_cache_ids_sem for write. */
+static void memcg_list_lru_detach(struct list_lru_node *nlru, int id)
+{
+	struct list_lru_memcg *table;
+	struct list_lru_one *l;
+
+	spin_lock_irq(&nlru->lock);
+	table = rcu_dereference_protected(nlru->memcg_lrus,
+					  lockdep_is_held(&nlru->lock));
+	l = table->lru[id];
+	rcu_assign_pointer(table->lru[id], NULL);
+	spin_unlock_irq(&nlru->lock);
+	if (l)
+		lru_slot_put(l);
+}
+
+static void memcg_list_lru_detach_all(int id)
+{
+	struct list_lru *lru;
+	int nid;
+
+	list_for_each_entry(lru, &list_lrus, list) {
+		if (!list_lru_memcg_aware(lru))
+			continue;
+		for_each_node(nid)
+			memcg_list_lru_detach(&lru->node[nid], id);
+	}
+}
+
+int memcg_list_lru_activate(int id)
+{
+	struct list_lru *lru;
+	int nid, ret = 0;
+
+	mutex_lock(&list_lrus_mutex);
+	list_for_each_entry(lru, &list_lrus, list) {
+		if (!list_lru_memcg_aware(lru))
+			continue;
+		for_each_node(nid) {
+			struct list_lru_node *nlru = &lru->node[nid];
+			struct list_lru_memcg *table;
+			struct list_lru_one *l = lru_slot_alloc();
+
+			if (!l) {
+				ret = -ENOMEM;
+				goto fail;
+			}
+			spin_lock_irq(&nlru->lock);
+			table = rcu_dereference_protected(nlru->memcg_lrus,
+						 lockdep_is_held(&nlru->lock));
+			rcu_assign_pointer(table->lru[id], l);
+			spin_unlock_irq(&nlru->lock);
+		}
+	}
+	set_bit(id, list_lru_active_ids);
+	goto out;
+fail:
+	/* The new ID has not been published to any cgroup yet. */
+	memcg_list_lru_detach_all(id);
+out:
+	mutex_unlock(&list_lrus_mutex);
+	return ret;
+}
+
+bool memcg_list_lru_deactivate(int id)
+{
+	struct list_lru *lru;
+	int nid;
+	bool ret = false;
+
+	mutex_lock(&list_lrus_mutex);
+	/*
+	 * All objects were reparented before this call. Check every slot
+	 * before unlinking any. If an invariant fails, retain the ID and
+	 * storage rather than letting a new cgroup reuse a live list.
+	 */
+	list_for_each_entry(lru, &list_lrus, list) {
+		if (!list_lru_memcg_aware(lru))
+			continue;
+		for_each_node(nid) {
+			struct list_lru_node *nlru = &lru->node[nid];
+			struct list_lru_one *l;
+			bool busy;
+
+			spin_lock_irq(&nlru->lock);
+			l = list_lru_from_memcg_idx(nlru, id);
+			busy = l && (l->nr_items || !list_empty(&l->list));
+			spin_unlock_irq(&nlru->lock);
+			if (WARN_ON_ONCE(busy))
+				goto out;
+		}
+	}
+	memcg_list_lru_detach_all(id);
+	clear_bit(id, list_lru_active_ids);
+	ret = true;
+out:
+	mutex_unlock(&list_lrus_mutex);
+	return ret;
+}
+#endif
+
 static void memcg_drain_list_lru_node(struct list_lru *lru, int nid,
 				      int src_idx, struct mem_cgroup *dst_memcg)
 {
@@ -562,7 +757,7 @@ static void memcg_drain_list_lru_node(struct list_lru *lru, int nid,
 	 * Keep the node lock: on 5.15 it serializes reparenting against
 	 * racing list_lru_add(). Empty source lists need no destination.
 	 */
-	if (!src->nr_items && list_empty(&src->list))
+	if (!src || (!src->nr_items && list_empty(&src->list)))
 		goto unlock;
 	dst = list_lru_from_memcg_idx(nlru, dst_idx);
 

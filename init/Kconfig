@@ -979,6 +979,17 @@ config MEMCG_KMEM
 	depends on MEMCG && !SLOB
 	default y
 
+config LIST_LRU_DYNAMIC_MEMCG
+	bool "Allocate memcg list-LRU slots for active cgroups (experimental)"
+	depends on MEMCG_KMEM
+	default n
+	help
+	  Allocate list-LRU entries only for active kernel-memory cgroup IDs
+	  rather than every slot of the entire capacity. Retire entries when
+	  their IDs are released, using RCU and walker references.
+	  Existing list-LRU structure layouts and exported APIs are retained.
+	  Enable only after cgroup and reclaim stress tests on the target.
+
 config BLK_CGROUP
 	bool "IO controller"
 	depends on BLOCK

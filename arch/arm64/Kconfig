@@ -1902,6 +1902,18 @@ config ARM64_TLB_RANGE
 	  The feature introduces new assembly instructions, and they were
 	  support when binutils >= 2.30.
 
+config ARM64_RECLAIM_TLB_BATCH
+	bool "Batch TLB completion within one locked anonymous page (experimental)"
+	depends on MMU && SWAP && SMP
+	default n
+	help
+	  On compatible CPUs, defer the completion barrier for multiple
+	  invalidations of a single locked swapcache page until the end
+	  of its reverse-map walk. No batch crosses page unlock or IO,
+	  and lazyfree, file, huge, KSM and notifier mappings are excluded.
+	  This avoids changes to mm_struct or task_struct. Enable only
+	  for ARM64 reclaim and data-integrity testing.
+
 config ARM64_MPAM
 	bool "Enable support for MPAM"
 	help
