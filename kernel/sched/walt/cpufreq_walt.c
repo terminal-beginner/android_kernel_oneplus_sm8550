@@ -1165,28 +1165,26 @@ static inline struct waltgov_tunables *to_waltgov_tunables(struct gov_attr_set *
 	return container_of(attr_set, struct waltgov_tunables, attr_set);
 }
 
-static DEFINE_MUTEX(min_rate_lock);
-
+/* Rate decisions and all three delay values share update_lock. */
 static void update_min_rate_limit_ns(struct waltgov_policy *wg_policy)
 {
-	mutex_lock(&min_rate_lock);
+	lockdep_assert_held(&wg_policy->update_lock);
 	wg_policy->min_rate_limit_ns = min(wg_policy->up_rate_delay_ns,
 					   wg_policy->down_rate_delay_ns);
-	mutex_unlock(&min_rate_lock);
 }
 
 static ssize_t up_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->up_rate_limit_us);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(tunables->up_rate_limit_us));
 }
 
 static ssize_t down_rate_limit_us_show(struct gov_attr_set *attr_set, char *buf)
 {
 	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
 
-	return scnprintf(buf, PAGE_SIZE, "%u\n", tunables->down_rate_limit_us);
+	return scnprintf(buf, PAGE_SIZE, "%u\n", READ_ONCE(tunables->down_rate_limit_us));
 }
 
 static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
@@ -1195,15 +1193,18 @@ static ssize_t up_rate_limit_us_store(struct gov_attr_set *attr_set,
 	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
 	struct waltgov_policy *wg_policy;
 	unsigned int rate_limit_us;
+	unsigned long flags;
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->up_rate_limit_us = rate_limit_us;
+	WRITE_ONCE(tunables->up_rate_limit_us, rate_limit_us);
 
 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
+		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 		wg_policy->up_rate_delay_ns = (u64)rate_limit_us * NSEC_PER_USEC;
 		update_min_rate_limit_ns(wg_policy);
+		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	}
 
 	return count;
@@ -1215,15 +1216,18 @@ static ssize_t down_rate_limit_us_store(struct gov_attr_set *attr_set,
 	struct waltgov_tunables *tunables = to_waltgov_tunables(attr_set);
 	struct waltgov_policy *wg_policy;
 	unsigned int rate_limit_us;
+	unsigned long flags;
 
 	if (kstrtouint(buf, 10, &rate_limit_us))
 		return -EINVAL;
 
-	tunables->down_rate_limit_us = rate_limit_us;
+	WRITE_ONCE(tunables->down_rate_limit_us, rate_limit_us);
 
 	list_for_each_entry(wg_policy, &attr_set->policy_list, tunables_hook) {
+		raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 		wg_policy->down_rate_delay_ns = (u64)rate_limit_us * NSEC_PER_USEC;
 		update_min_rate_limit_ns(wg_policy);
+		raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	}
 
 	return count;
@@ -1913,15 +1917,18 @@ static int waltgov_start(struct cpufreq_policy *policy)
 {
 	struct waltgov_policy *wg_policy = policy->governor_data;
 	unsigned int cpu;
+	unsigned long flags;
 #ifdef CONFIG_OPLUS_FEATURE_SUGOV_TL
 	int ret;
 #endif
 
+	raw_spin_lock_irqsave(&wg_policy->update_lock, flags);
 	wg_policy->up_rate_delay_ns =
-		(u64)wg_policy->tunables->up_rate_limit_us * NSEC_PER_USEC;
+		(u64)READ_ONCE(wg_policy->tunables->up_rate_limit_us) * NSEC_PER_USEC;
 	wg_policy->down_rate_delay_ns =
-		(u64)wg_policy->tunables->down_rate_limit_us * NSEC_PER_USEC;
+		(u64)READ_ONCE(wg_policy->tunables->down_rate_limit_us) * NSEC_PER_USEC;
 	update_min_rate_limit_ns(wg_policy);
+	raw_spin_unlock_irqrestore(&wg_policy->update_lock, flags);
 	wg_policy->last_freq_update_time	= 0;
 	wg_policy->next_freq			= 0;
 	wg_policy->limits_changed		= false;
