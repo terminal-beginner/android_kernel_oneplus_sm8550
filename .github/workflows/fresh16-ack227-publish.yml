@@ -1,0 +1,19 @@
+name: Publish reviewed Fresh16 ACK candidate
+on:
+  push:
+    branches: [audit/Fresh16-ack227-publish]
+    paths: ['.github/workflows/fresh16-ack227-publish.yml']
+permissions:
+  contents: write
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Reconstruct exact reviewed tree and publish candidate
+        shell: bash
+        run: |
+          git config user.name "Fresh16 upstream"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          python3 .fresh16-upstream/publish.py --push
