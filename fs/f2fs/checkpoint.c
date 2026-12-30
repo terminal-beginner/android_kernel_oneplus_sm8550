@@ -510,6 +510,7 @@ retry:
 	if (!e) {
 		if (!new) {
 			spin_unlock(&im->ino_lock);
+			radix_tree_preload_end();
 			goto retry;
 		}
 		e = new;
@@ -552,28 +553,113 @@ static void __remove_ino_entry(struct f2fs_sb_info *sbi, nid_t ino, int type)
 	spin_unlock(&im->ino_lock);
 }
 
+/* Keep the existing enum and inode_management layout for vendor ABI. */
+static bool f2fs_ino_uses_bitmap(int type)
+{
+	return type == APPEND_INO || type == UPDATE_INO ||
+		type == TRANS_DIR_INO || type == XATTR_DIR_INO;
+}
+
+/*
+ * A radix tree value has BITS_PER_XA_VALUE usable bits.  These inode types
+ * only track membership, so no per-inode slab object or list is needed.
+ * Keep ino_num as the count of set bits (not the count of radix slots).
+ */
+static void __set_ino_bitmap(struct f2fs_sb_info *sbi, nid_t ino, int type)
+{
+	struct inode_management *im = &sbi->im[type];
+	unsigned long index = ino / BITS_PER_XA_VALUE;
+	unsigned long mask = BIT(ino % BITS_PER_XA_VALUE);
+	void __rcu **slot;
+	unsigned long bitmap;
+	void *entry;
+	int ret;
+
+	/* The tree uses GFP_ATOMIC under ino_lock.  Preload outside it. */
+	while (radix_tree_preload(GFP_NOFS | __GFP_NOFAIL))
+		cond_resched();
+
+	spin_lock(&im->ino_lock);
+	slot = radix_tree_lookup_slot(&im->ino_root, index);
+	if (slot) {
+		entry = radix_tree_deref_slot_protected(slot, &im->ino_lock);
+		bitmap = xa_to_value(entry);
+		if (!(bitmap & mask)) {
+			radix_tree_replace_slot(&im->ino_root, slot,
+						xa_mk_value(bitmap | mask));
+			im->ino_num++;
+		}
+	} else {
+		ret = radix_tree_insert(&im->ino_root, index, xa_mk_value(mask));
+		f2fs_bug_on(sbi, ret);
+		if (!ret)
+			im->ino_num++;
+	}
+	spin_unlock(&im->ino_lock);
+	radix_tree_preload_end();
+}
+
+static void __clear_ino_bitmap(struct f2fs_sb_info *sbi, nid_t ino, int type)
+{
+	struct inode_management *im = &sbi->im[type];
+	unsigned long index = ino / BITS_PER_XA_VALUE;
+	unsigned long mask = BIT(ino % BITS_PER_XA_VALUE);
+	void __rcu **slot;
+	unsigned long bitmap;
+	void *entry;
+
+	spin_lock(&im->ino_lock);
+	slot = radix_tree_lookup_slot(&im->ino_root, index);
+	if (slot) {
+		entry = radix_tree_deref_slot_protected(slot, &im->ino_lock);
+		bitmap = xa_to_value(entry);
+		if (bitmap & mask) {
+			bitmap &= ~mask;
+			if (bitmap)
+				radix_tree_replace_slot(&im->ino_root, slot,
+							xa_mk_value(bitmap));
+			else
+				radix_tree_delete(&im->ino_root, index);
+			im->ino_num--;
+		}
+	}
+	spin_unlock(&im->ino_lock);
+}
+
 void f2fs_add_ino_entry(struct f2fs_sb_info *sbi, nid_t ino, int type)
 {
-	/* add new dirty ino entry into list */
-	__add_ino_entry(sbi, ino, 0, type);
+	if (f2fs_ino_uses_bitmap(type))
+		__set_ino_bitmap(sbi, ino, type);
+	else
+		__add_ino_entry(sbi, ino, 0, type);
 }
 
 void f2fs_remove_ino_entry(struct f2fs_sb_info *sbi, nid_t ino, int type)
 {
-	/* remove dirty ino entry from list */
-	__remove_ino_entry(sbi, ino, type);
+	if (f2fs_ino_uses_bitmap(type))
+		__clear_ino_bitmap(sbi, ino, type);
+	else
+		__remove_ino_entry(sbi, ino, type);
 }
 
-/* mode should be APPEND_INO, UPDATE_INO or TRANS_DIR_INO */
+/* Bitmap-backed inode types need only a membership lookup. */
 bool f2fs_exist_written_data(struct f2fs_sb_info *sbi, nid_t ino, int mode)
 {
 	struct inode_management *im = &sbi->im[mode];
-	struct ino_entry *e;
+	void *entry;
+	bool exists;
 
 	spin_lock(&im->ino_lock);
-	e = radix_tree_lookup(&im->ino_root, ino);
+	if (f2fs_ino_uses_bitmap(mode)) {
+		entry = radix_tree_lookup(&im->ino_root,
+					  ino / BITS_PER_XA_VALUE);
+		exists = entry && (xa_to_value(entry) &
+				   BIT(ino % BITS_PER_XA_VALUE));
+	} else {
+		exists = !!radix_tree_lookup(&im->ino_root, ino);
+	}
 	spin_unlock(&im->ino_lock);
-	return e ? true : false;
+	return exists;
 }
 
 void f2fs_release_ino_entry(struct f2fs_sb_info *sbi, bool all)
@@ -585,6 +671,12 @@ void f2fs_release_ino_entry(struct f2fs_sb_info *sbi, bool all)
 		struct inode_management *im = &sbi->im[i];
 
 		spin_lock(&im->ino_lock);
+		if (f2fs_ino_uses_bitmap(i)) {
+			xa_destroy(&im->ino_root);
+			im->ino_num = 0;
+			spin_unlock(&im->ino_lock);
+			continue;
+		}
 		list_for_each_entry_safe(e, tmp, &im->ino_list, list) {
 			list_del(&e->list);
 			radix_tree_delete(&im->ino_root, e->ino);

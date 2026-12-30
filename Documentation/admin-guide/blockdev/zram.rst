@@ -208,6 +208,7 @@ comp_algorithm    	RW	show and change the compression algorithm
 compact           	WO	trigger memory compaction
 debug_stat        	RO	this file is used for zram debugging purposes
 backing_dev	  	RW	set up backend storage for zram to write out
+compressed_writeback    RW	select compressed backing writes before setup
 idle		  	WO	mark allocated slot as idle
 ======================  ======  ===============================================
 
@@ -316,6 +317,21 @@ To use the feature, admin should set up backing device via::
 	echo /dev/sda5 > /sys/block/zramX/backing_dev
 
 before disksize setting. It supports only partition at this moment.
+
+On 4 KiB page systems, optional compressed writeback avoids decompressing
+compressible pages before sending them to the backing device. To enable it,
+set the following attribute on a new or reset zram device **before** setting
+`backing_dev` and `disksize`::
+
+	echo 1 > /sys/block/zramX/compressed_writeback
+
+The default is 0, and reset restores the default. Incompressible pages
+are still written raw. A compressed page is expanded on read in a
+reclaim-capable workqueue. Each written-back page still occupies one
+4 KiB backing block: this saves decompression work on writeback, not
+backing storage capacity or the number of bytes written to flash.
+The mode has no effect without a backing device and explicit writeback
+requests. Do not use a backing partition containing data.
 If admin wants to use incompressible page writeback, they could do via::
 
 	echo huge > /sys/block/zramX/writeback

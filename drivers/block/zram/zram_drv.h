@@ -90,6 +90,8 @@ struct zram_stats {
 #endif
 };
 
+struct zram_cwb;
+
 struct zram {
 	struct zram_table_entry *table;
 	struct zs_pool *mem_pool;
@@ -124,6 +126,11 @@ struct zram {
 #endif
 #ifdef CONFIG_ZRAM_MEMORY_TRACKING
 	struct dentry *debugfs_dir;
+#endif
+#ifdef CONFIG_ZRAM_WRITEBACK
+	/* Private opt-in compressed backing-store state. */
+	bool wb_compressed;
+	struct zram_cwb *cwb;
 #endif
 };
 #endif

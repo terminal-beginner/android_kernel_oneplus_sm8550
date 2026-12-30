@@ -137,3 +137,16 @@ Description:
 		The writeback_limit file is read-write and specifies the maximum
 		amount of writeback ZRAM can do. The limit could be changed
 		in run time.
+
+
+What:		/sys/block/zram<id>/compressed_writeback
+Date:		December 2026
+Description:
+		With CONFIG_ZRAM_WRITEBACK and a 4 KiB page size, this
+		read-write boolean selects compressed backing writes.
+		Zero (default) writes raw pages. One stores compressed
+		bytes for compressible pages and decompresses on read.
+		Set before backing_dev and disksize; changes afterwards
+		return -EBUSY. Reset restores zero. Other page sizes
+		reject enabling with -EOPNOTSUPP. Backing block size
+		and writeback limits are unchanged.

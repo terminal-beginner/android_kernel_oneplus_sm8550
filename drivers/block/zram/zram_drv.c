@@ -34,6 +34,9 @@
 #include <linux/debugfs.h>
 #include <linux/cpuhotplug.h>
 #include <linux/part_stat.h>
+#include <linux/refcount.h>
+#include <linux/workqueue.h>
+#include <linux/wait.h>
 
 #include "zram_drv.h"
 
@@ -395,6 +398,131 @@ static ssize_t writeback_limit_show(struct device *dev,
 	return scnprintf(buf, PAGE_SIZE, "%llu\n", val);
 }
 
+/*
+ * Optional compressed writeback for the 4 KiB GKI block size. Each backing
+ * block still stores one swap page. Keep a reference until the read and
+ * any deferred decompression finish, even if the slot is freed meanwhile.
+ */
+struct zram_cwb {
+	refcount_t *refs;
+	struct bio_set bioset;
+	struct workqueue_struct *wq;
+	spinlock_t io_lock;
+	wait_queue_head_t wait;
+	unsigned int inflight;
+};
+
+/* Allocated as the front pad of a bio from the private bioset. */
+struct zram_cwb_read {
+	struct work_struct work;
+	struct zram *zram;
+	struct bio *parent;
+	unsigned long entry;
+	unsigned int size;
+	struct bio bio;
+};
+
+static struct zram_cwb *zram_cwb_create(unsigned long nr_pages)
+{
+	struct zram_cwb *cwb;
+	int ret;
+
+	cwb = kzalloc(sizeof(*cwb), GFP_KERNEL);
+	if (!cwb)
+		return ERR_PTR(-ENOMEM);
+
+	cwb->refs = kvcalloc(nr_pages, sizeof(*cwb->refs), GFP_KERNEL);
+	if (!cwb->refs) {
+		ret = -ENOMEM;
+		goto free_cwb;
+	}
+
+	spin_lock_init(&cwb->io_lock);
+	init_waitqueue_head(&cwb->wait);
+
+	ret = bioset_init(&cwb->bioset, 32,
+			  offsetof(struct zram_cwb_read, bio),
+			  BIOSET_NEED_BVECS | BIOSET_NEED_RESCUER);
+	if (ret)
+		goto free_refs;
+
+	/* Swap-in must be able to make progress under memory pressure. */
+	cwb->wq = alloc_workqueue("zram-cwb", WQ_UNBOUND | WQ_HIGHPRI |
+				  WQ_MEM_RECLAIM, 0);
+	if (!cwb->wq) {
+		ret = -ENOMEM;
+		goto exit_bioset;
+	}
+	return cwb;
+
+exit_bioset:
+	bioset_exit(&cwb->bioset);
+free_refs:
+	kvfree(cwb->refs);
+free_cwb:
+	kfree(cwb);
+	return ERR_PTR(ret);
+}
+
+static void zram_cwb_wait(struct zram_cwb *cwb)
+{
+	if (!cwb)
+		return;
+
+	/* Serialize with the last I/O completion, not just its wakeup. */
+	spin_lock_irq(&cwb->io_lock);
+	wait_event_lock_irq(cwb->wait, !cwb->inflight, cwb->io_lock);
+	spin_unlock_irq(&cwb->io_lock);
+}
+
+static void zram_cwb_destroy(struct zram_cwb *cwb)
+{
+	if (!cwb)
+		return;
+
+	zram_cwb_wait(cwb);
+	destroy_workqueue(cwb->wq);
+	bioset_exit(&cwb->bioset);
+	kvfree(cwb->refs);
+	kfree(cwb);
+}
+
+/* The setting is immutable from backing-device setup through reset. */
+static ssize_t compressed_writeback_store(struct device *dev,
+		struct device_attribute *attr, const char *buf, size_t len)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+	if (val && PAGE_SIZE != ZRAM_LOGICAL_BLOCK_SIZE)
+		return -EOPNOTSUPP;
+
+	down_write(&zram->init_lock);
+	if (init_done(zram) || zram->backing_dev) {
+		up_write(&zram->init_lock);
+		return -EBUSY;
+	}
+	zram->wb_compressed = val;
+	up_write(&zram->init_lock);
+	return len;
+}
+
+static ssize_t compressed_writeback_show(struct device *dev,
+		struct device_attribute *attr, char *buf)
+{
+	struct zram *zram = dev_to_zram(dev);
+	bool val;
+
+	down_read(&zram->init_lock);
+	val = zram->wb_compressed;
+	up_read(&zram->init_lock);
+	return sysfs_emit(buf, "%d\n", val);
+}
+
 static void reset_bdev(struct zram *zram)
 {
 	struct block_device *bdev;
@@ -402,6 +530,8 @@ static void reset_bdev(struct zram *zram)
 	if (!zram->backing_dev)
 		return;
 
+	zram_cwb_destroy(zram->cwb);
+	zram->cwb = NULL;
 	bdev = zram->bdev;
 	blkdev_put(bdev, FMODE_READ|FMODE_WRITE|FMODE_EXCL);
 	/* hope filp_close flush all of IO */
@@ -454,6 +584,7 @@ static ssize_t backing_dev_store(struct device *dev,
 	unsigned int bitmap_sz;
 	unsigned long nr_pages, *bitmap = NULL;
 	struct block_device *bdev = NULL;
+	struct zram_cwb *cwb = NULL;
 	int err;
 	struct zram *zram = dev_to_zram(dev);
 
@@ -512,8 +643,18 @@ static ssize_t backing_dev_store(struct device *dev,
 		goto out;
 	}
 
+	if (zram->wb_compressed) {
+		cwb = zram_cwb_create(nr_pages);
+		if (IS_ERR(cwb)) {
+			err = PTR_ERR(cwb);
+			cwb = NULL;
+			goto out;
+		}
+	}
+
 	reset_bdev(zram);
 
+	zram->cwb = cwb;
 	zram->bdev = bdev;
 	zram->backing_dev = backing_dev;
 	zram->bitmap = bitmap;
@@ -536,6 +677,7 @@ static ssize_t backing_dev_store(struct device *dev,
 
 	return len;
 out:
+	zram_cwb_destroy(cwb);
 	kvfree(bitmap);
 
 	if (bdev)
@@ -563,6 +705,8 @@ retry:
 	if (test_and_set_bit(blk_idx, zram->bitmap))
 		goto retry;
 
+	if (zram->cwb)
+		refcount_set(&zram->cwb->refs[blk_idx], 1);
 	atomic64_inc(&zram->stats.bd_count);
 	return blk_idx;
 }
@@ -571,9 +715,143 @@ static void free_block_bdev(struct zram *zram, unsigned long blk_idx)
 {
 	int was_set;
 
+	if (zram->cwb && !refcount_dec_and_test(&zram->cwb->refs[blk_idx]))
+		return;
+
 	was_set = test_and_clear_bit(blk_idx, zram->bitmap);
 	WARN_ON_ONCE(!was_set);
 	atomic64_dec(&zram->stats.bd_count);
+}
+
+/* Called under the zram slot lock, before publishing the read request. */
+static void zram_cwb_pin(struct zram *zram, unsigned long entry)
+{
+	struct zram_cwb *cwb = zram->cwb;
+	unsigned long flags;
+
+	refcount_inc(&cwb->refs[entry]);
+	spin_lock_irqsave(&cwb->io_lock, flags);
+	cwb->inflight++;
+	spin_unlock_irqrestore(&cwb->io_lock, flags);
+}
+
+static void zram_cwb_unpin(struct zram *zram, unsigned long entry)
+{
+	struct zram_cwb *cwb = zram->cwb;
+	unsigned long flags;
+
+	free_block_bdev(zram, entry);
+	spin_lock_irqsave(&cwb->io_lock, flags);
+	if (!--cwb->inflight)
+		wake_up_all(&cwb->wait);
+	spin_unlock_irqrestore(&cwb->io_lock, flags);
+}
+
+static void zram_cwb_complete(struct zram_cwb_read *req, blk_status_t status)
+{
+	struct zram *zram = req->zram;
+	struct bio *parent = req->parent;
+	unsigned long entry = req->entry;
+	struct page *page = bio_first_page_all(&req->bio);
+
+	if (status) {
+		void *mem = kmap_local_page(page);
+
+		memset(mem, 0, PAGE_SIZE);
+		kunmap_local(mem);
+		atomic64_inc(&zram->stats.failed_reads);
+		if (!READ_ONCE(parent->bi_status))
+			WRITE_ONCE(parent->bi_status, status);
+	}
+
+	flush_dcache_page(page);
+	bio_put(&req->bio);
+	/* This drops the remaining reference added before child submission. */
+	bio_endio(parent);
+	zram_cwb_unpin(zram, entry);
+}
+
+static void zram_cwb_decompress(struct work_struct *work)
+{
+	struct zram_cwb_read *req =
+		container_of(work, struct zram_cwb_read, work);
+	struct page *page = bio_first_page_all(&req->bio);
+	struct zcomp_strm *zstrm;
+	unsigned int len = PAGE_SIZE;
+	void *mem;
+	int ret;
+
+	/* Compressed input is in the destination page; expand via scratch. */
+	zstrm = zcomp_stream_get(req->zram->comp);
+	mem = kmap_local_page(page);
+	ret = crypto_comp_decompress(zstrm->tfm, mem, req->size,
+				       zstrm->buffer, &len);
+	if (!ret && len == PAGE_SIZE)
+		memcpy(mem, zstrm->buffer, PAGE_SIZE);
+	else
+		ret = -EIO;
+	kunmap_local(mem);
+	zcomp_stream_put(req->zram->comp);
+
+	zram_cwb_complete(req, ret ? BLK_STS_IOERR : BLK_STS_OK);
+}
+
+static void zram_cwb_endio(struct bio *bio)
+{
+	struct zram_cwb_read *req =
+		container_of(bio, struct zram_cwb_read, bio);
+
+	/* Size zero denotes a raw/incompressible backing page. */
+	if (bio->bi_status || !req->size)
+		zram_cwb_complete(req, bio->bi_status);
+	else
+		queue_work(req->zram->cwb->wq, &req->work);
+}
+
+/*
+ * The parent bio retains the destination page until our child completes;
+ * the refcount pins the source backing block across slot reuse.
+ */
+static int zram_cwb_submit_read(struct zram *zram, struct page *page,
+				unsigned long entry, unsigned int size,
+				struct bio *parent)
+{
+	struct zram_cwb_read *req;
+	struct bio *bio;
+	int ret;
+
+	/* Match the existing 5.15 async read allocation context. */
+	bio = bio_alloc_bioset(GFP_ATOMIC, 1, &zram->cwb->bioset);
+	if (!bio) {
+		ret = -ENOMEM;
+		goto unpin;
+	}
+
+	req = container_of(bio, struct zram_cwb_read, bio);
+	INIT_WORK(&req->work, zram_cwb_decompress);
+	req->zram = zram;
+	req->parent = parent;
+	req->entry = entry;
+	req->size = size;
+	bio_set_dev(bio, zram->bdev);
+	bio->bi_iter.bi_sector = entry * SECTORS_PER_PAGE;
+	bio->bi_opf = parent->bi_opf;
+	bio->bi_end_io = zram_cwb_endio;
+
+	if (bio_add_page(bio, page, PAGE_SIZE, 0) != PAGE_SIZE) {
+		bio_put(bio);
+		ret = -EIO;
+		goto unpin;
+	}
+
+	atomic64_inc(&zram->stats.bd_reads);
+	bio_inc_remaining(parent);
+	submit_bio(bio);
+	return 1;
+
+unpin:
+	zram_cwb_unpin(zram, entry);
+	return ret;
 }
 
 static void zram_page_end_io(struct bio *bio)
@@ -671,6 +949,7 @@ static ssize_t writeback_store(struct device *dev,
 
 	for (; nr_pages != 0; index++, nr_pages--) {
 		struct bio_vec bvec;
+		unsigned int wb_size = 0;
 
 		bvec.bv_page = page;
 		bvec.bv_len = PAGE_SIZE;
@@ -714,8 +993,31 @@ static ssize_t writeback_store(struct device *dev,
 		zram_set_flag(zram, index, ZRAM_UNDER_WB);
 		/* Need for hugepage writeback racing */
 		zram_set_flag(zram, index, ZRAM_IDLE);
+		if (zram->cwb) {
+			unsigned int size = zram_get_obj_size(zram, index);
+			unsigned long handle = zram_get_handle(zram, index);
+			void *src, *dst;
+
+			if (WARN_ON_ONCE(!handle || !size || size > PAGE_SIZE)) {
+				zram_clear_flag(zram, index, ZRAM_UNDER_WB);
+				zram_clear_flag(zram, index, ZRAM_IDLE);
+				ret = -EIO;
+				goto next;
+			}
+
+			/* Copy existing compressed bytes, never decompress on write. */
+			src = zs_map_object(zram->mem_pool, handle, ZS_MM_RO);
+			dst = kmap_local_page(page);
+			memcpy(dst, src, size);
+			/* Avoid exposing stale data in the unwritten tail. */
+			memset(dst + size, 0, PAGE_SIZE - size);
+			kunmap_local(dst);
+			zs_unmap_object(zram->mem_pool, handle);
+			if (size < PAGE_SIZE)
+				wb_size = size;
+		}
 		zram_slot_unlock(zram, index);
-		if (zram_bvec_read(zram, &bvec, index, 0, NULL)) {
+		if (!zram->cwb && zram_bvec_read(zram, &bvec, index, 0, NULL)) {
 			zram_slot_lock(zram, index);
 			zram_clear_flag(zram, index, ZRAM_UNDER_WB);
 			zram_clear_flag(zram, index, ZRAM_IDLE);
@@ -770,6 +1072,8 @@ static ssize_t writeback_store(struct device *dev,
 		zram_clear_flag(zram, index, ZRAM_UNDER_WB);
 		zram_set_flag(zram, index, ZRAM_WB);
 		zram_set_element(zram, index, blk_idx);
+		/* For WB slots obj_size is the compressed on-disk length. */
+		zram_set_obj_size(zram, index, wb_size);
 		blk_idx = 0;
 		atomic64_inc(&zram->stats.pages_stored);
 		spin_lock(&zram->wb_limit_lock);
@@ -1244,15 +1548,27 @@ static int __zram_bvec_read(struct zram *zram, struct page *page, u32 index,
 	zram_slot_lock(zram, index);
 	if (zram_test_flag(zram, index, ZRAM_WB)) {
 		struct bio_vec bvec;
+		unsigned long entry = zram_get_element(zram, index);
 
+#ifdef CONFIG_ZRAM_WRITEBACK
+		if (zram->cwb) {
+			size = zram_get_obj_size(zram, index);
+			/* Compressed writeback only supports full 4 KiB bios. */
+			if (WARN_ON_ONCE(!bio || partial_io || size >= PAGE_SIZE)) {
+				zram_slot_unlock(zram, index);
+				return -EIO;
+			}
+			zram_cwb_pin(zram, entry);
+			zram_slot_unlock(zram, index);
+			return zram_cwb_submit_read(zram, page, entry, size, bio);
+		}
+#endif
 		zram_slot_unlock(zram, index);
 
 		bvec.bv_page = page;
 		bvec.bv_len = PAGE_SIZE;
 		bvec.bv_offset = 0;
-		return read_from_bdev(zram, &bvec,
-				zram_get_element(zram, index),
-				bio, partial_io);
+		return read_from_bdev(zram, &bvec, entry, bio, partial_io);
 	}
 
 	handle = zram_get_handle(zram, index);
@@ -1706,6 +2022,10 @@ static void zram_reset_device(struct zram *zram)
 	zram->limit_pages = 0;
 
 	if (!init_done(zram)) {
+#ifdef CONFIG_ZRAM_WRITEBACK
+		reset_bdev(zram);
+		zram->wb_compressed = false;
+#endif
 		up_write(&zram->init_lock);
 		return;
 	}
@@ -1717,12 +2037,18 @@ static void zram_reset_device(struct zram *zram)
 	set_capacity_and_notify(zram->disk, 0);
 	part_stat_set_all(zram->disk->part0, 0);
 
-	up_write(&zram->init_lock);
+#ifdef CONFIG_ZRAM_WRITEBACK
+	zram_cwb_wait(zram->cwb);
+#endif
 	/* I/O operation under all of CPU are done so let's free */
 	zram_meta_free(zram, disksize);
 	memset(&zram->stats, 0, sizeof(zram->stats));
 	zcomp_destroy(comp);
 	reset_bdev(zram);
+#ifdef CONFIG_ZRAM_WRITEBACK
+	zram->wb_compressed = false;
+#endif
+	up_write(&zram->init_lock);
 }
 
 static ssize_t disksize_store(struct device *dev,
@@ -1853,6 +2179,7 @@ static DEVICE_ATTR_RW(max_comp_streams);
 static DEVICE_ATTR_RW(comp_algorithm);
 #ifdef CONFIG_ZRAM_WRITEBACK
 static DEVICE_ATTR_RW(backing_dev);
+static DEVICE_ATTR_RW(compressed_writeback);
 static DEVICE_ATTR_WO(writeback);
 static DEVICE_ATTR_RW(writeback_limit);
 static DEVICE_ATTR_RW(writeback_limit_enable);
@@ -1870,6 +2197,7 @@ static struct attribute *zram_disk_attrs[] = {
 	&dev_attr_comp_algorithm.attr,
 #ifdef CONFIG_ZRAM_WRITEBACK
 	&dev_attr_backing_dev.attr,
+	&dev_attr_compressed_writeback.attr,
 	&dev_attr_writeback.attr,
 	&dev_attr_writeback_limit.attr,
 	&dev_attr_writeback_limit_enable.attr,

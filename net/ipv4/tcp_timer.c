@@ -297,7 +297,9 @@ void tcp_delack_timer_handler(struct sock *sk)
 		sk_reset_timer(sk, &icsk->icsk_delack_timer, icsk->icsk_ack.timeout);
 		goto out;
 	}
-	icsk->icsk_ack.pending &= ~ICSK_ACK_TIMER;
+	/* Pair with timer callback acquire loads. */
+	smp_store_release(&icsk->icsk_ack.pending,
+			  icsk->icsk_ack.pending & ~ICSK_ACK_TIMER);
 
 	if (inet_csk_ack_scheduled(sk)) {
 		if (!inet_csk_in_pingpong_mode(sk)) {
@@ -336,6 +338,14 @@ static void tcp_delack_timer(struct timer_list *t)
 			from_timer(icsk, t, icsk_delack_timer);
 	struct sock *sk = &icsk->icsk_inet.sk;
 
+	/* No pending timer work: avoid locking, unless the old handler
+	 * still needs to return forward-allocated socket memory.
+	 */
+	if (!(smp_load_acquire(&icsk->icsk_ack.pending) & ICSK_ACK_TIMER) &&
+	    !READ_ONCE(tcp_sk(sk)->compressed_ack) &&
+	    READ_ONCE(sk->sk_forward_alloc) < SK_MEM_QUANTUM)
+		goto out;
+
 	bh_lock_sock(sk);
 	if (!sock_owned_by_user(sk)) {
 		tcp_delack_timer_handler(sk);
@@ -346,6 +356,7 @@ static void tcp_delack_timer(struct timer_list *t)
 			sock_hold(sk);
 	}
 	bh_unlock_sock(sk);
+out:
 	sock_put(sk);
 }
 
@@ -651,11 +662,13 @@ void tcp_write_timer_handler(struct sock *sk)
 		tcp_send_loss_probe(sk);
 		break;
 	case ICSK_TIME_RETRANS:
-		icsk->icsk_pending = 0;
+		/* Pair with timer callback acquire loads. */
+		smp_store_release(&icsk->icsk_pending, 0);
 		tcp_retransmit_timer(sk);
 		break;
 	case ICSK_TIME_PROBE0:
-		icsk->icsk_pending = 0;
+		/* Pair with timer callback acquire loads. */
+		smp_store_release(&icsk->icsk_pending, 0);
 		tcp_probe_timer(sk);
 		break;
 	}
@@ -670,6 +683,13 @@ static void tcp_write_timer(struct timer_list *t)
 			from_timer(icsk, t, icsk_retransmit_timer);
 	struct sock *sk = &icsk->icsk_inet.sk;
 
+	/* No pending timer work: avoid locking, unless the old handler
+	 * still needs to return forward-allocated socket memory.
+	 */
+	if (!smp_load_acquire(&icsk->icsk_pending) &&
+	    READ_ONCE(sk->sk_forward_alloc) < SK_MEM_QUANTUM)
+		goto out;
+
 	bh_lock_sock(sk);
 	if (!sock_owned_by_user(sk)) {
 		tcp_write_timer_handler(sk);
@@ -679,6 +699,7 @@ static void tcp_write_timer(struct timer_list *t)
 			sock_hold(sk);
 	}
 	bh_unlock_sock(sk);
+out:
 	sock_put(sk);
 }
 
