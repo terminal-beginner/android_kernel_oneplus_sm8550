@@ -176,14 +176,15 @@ unsigned long list_lru_count_one(struct list_lru *lru,
 {
 	struct list_lru_node *nlru = &lru->node[nid];
 	struct list_lru_one *l;
-	unsigned long count;
+	long count;
 
 	rcu_read_lock();
 	l = list_lru_from_memcg_idx(nlru, memcg_cache_id(memcg));
 	count = READ_ONCE(l->nr_items);
 	rcu_read_unlock();
 
-	return count;
+	/* Reparenting may temporarily leave a negative item count. */
+	return max(count, 0L);
 }
 EXPORT_SYMBOL_GPL(list_lru_count_one);
 
@@ -319,34 +320,57 @@ static void init_one_lru(struct list_lru_one *l)
 }
 
 #ifdef CONFIG_MEMCG_KMEM
+/*
+ * Keep the existing per-node pointer table and all public list_lru layouts.
+ * Allocate the entries for one table growth in a compact block instead of
+ * one kmalloc object per entry. The block outlives every RCU-visible table
+ * that references it, exactly as the individual entries did previously.
+ * All destruction ranges (initial allocation, completed growth rollback,
+ * and full teardown) start and end at allocation boundaries.
+ */
+struct list_lru_memcg_block {
+	unsigned int nr;
+	struct list_lru_one entries[];
+};
+
 static void __memcg_destroy_list_lru_node(struct list_lru_memcg *memcg_lrus,
 					  int begin, int end)
 {
-	int i;
+	int i = begin;
 
-	for (i = begin; i < end; i++)
-		kfree(memcg_lrus->lru[i]);
+	while (i < end) {
+		struct list_lru_memcg_block *block;
+
+		block = container_of(memcg_lrus->lru[i],
+				     struct list_lru_memcg_block, entries[0]);
+		if (WARN_ON_ONCE(!block->nr || block->nr > end - i))
+			return;
+		i += block->nr;
+		kvfree(block);
+	}
 }
 
 static int __memcg_init_list_lru_node(struct list_lru_memcg *memcg_lrus,
 				      int begin, int end)
 {
+	struct list_lru_memcg_block *block;
 	int i;
 
-	for (i = begin; i < end; i++) {
-		struct list_lru_one *l;
+	if (begin == end)
+		return 0;
 
-		l = kmalloc(sizeof(struct list_lru_one), GFP_KERNEL);
-		if (!l)
-			goto fail;
+	block = kvmalloc(struct_size(block, entries, end - begin), GFP_KERNEL);
+	if (!block)
+		return -ENOMEM;
+
+	block->nr = end - begin;
+	for (i = begin; i < end; i++) {
+		struct list_lru_one *l = &block->entries[i - begin];
 
 		init_one_lru(l);
 		memcg_lrus->lru[i] = l;
 	}
 	return 0;
-fail:
-	__memcg_destroy_list_lru_node(memcg_lrus, begin, i);
-	return -ENOMEM;
 }
 
 static int memcg_init_list_lru_node(struct list_lru_node *nlru)
