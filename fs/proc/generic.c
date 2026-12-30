@@ -378,8 +378,26 @@ struct proc_dir_entry *proc_register(struct proc_dir_entry *dir,
 	write_lock(&proc_subdir_lock);
 	dp->parent = dir;
 	if (pde_subdir_insert(dir, dp) == false) {
-		WARN(1, "proc_dir_entry '%s/%s' already registered\n",
-		     dir->name, dp->name);
+		struct proc_dir_entry *existing;
+
+		existing = pde_subdir_find(dir, dp->name, dp->namelen);
+		/*
+		 * Oplus vendor modules share these two top-level directories.
+		 * Legacy callers intentionally fall back to a full child path
+		 * when proc_mkdir() returns NULL. Keep that ownership contract:
+		 * never return the existing entry or remove it on failure.
+		 * All other collisions (including different entry types) warn.
+		 */
+		if (!(dir == &proc_root && existing && S_ISDIR(dp->mode) &&
+		      (!strcmp(dp->name, "oplus_mem") ||
+		       !strcmp(dp->name, "task_info")) &&
+		      existing->mode == dp->mode &&
+		      !existing->data && !dp->data &&
+		      existing->flags == dp->flags &&
+		      existing->proc_iops == dp->proc_iops &&
+		      existing->proc_dir_ops == dp->proc_dir_ops))
+			WARN(1, "proc_dir_entry '%s/%s' already registered\n",
+			     dir->name, dp->name);
 		write_unlock(&proc_subdir_lock);
 		goto out_free_inum;
 	}
