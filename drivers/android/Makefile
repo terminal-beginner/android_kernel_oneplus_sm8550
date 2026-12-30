@@ -9,3 +9,5 @@ obj-$(CONFIG_ANDROID_VENDOR_HOOKS) += vendor_hooks.o
 #ifdef CONFIG_OPLUS_BINDER_STRATEGY
 obj-$(CONFIG_OPLUS_BINDER_STRATEGY) += oplus_binder/
 #endif
+obj-$(CONFIG_ANDROID_WRAPFD)		+= wrapfd.o
+obj-$(CONFIG_ANDROID_WRAPFD_KUNIT_TEST)	+= tests/

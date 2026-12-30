@@ -921,10 +921,13 @@ static void ax88179_rx_fixup
 	u8 *rx_data;
 	u32 const actual_length = desc->urb->actual_length;
 	u32 rx_hdr = 0, pkt_hdr = 0, pkt_hdr_curr = 0, hdr_off = 0;
-	u32 aa = 0;
+	u32 aa = 0, metadata_len;
 	int pkt_cnt = 0;
 	struct net_device *netdev = axdev->netdev;
 	struct net_device_stats *stats = ax_get_stats(netdev);
+
+	if (actual_length < sizeof(rx_hdr))
+		goto malformed;
 
 	memcpy(&rx_hdr, (((u8 *)desc->head) + actual_length - 4),
 	       sizeof(rx_hdr));
@@ -934,7 +937,10 @@ static void ax88179_rx_fixup
 	hdr_off = rx_hdr >> 16;
 	pkt_hdr_curr = hdr_off;
 
-	aa = (actual_length - (((pkt_cnt + 2) & 0xFE) * 4));
+	metadata_len = ((pkt_cnt + 2) & 0xFE) * 4;
+	if (metadata_len > actual_length)
+		goto malformed;
+	aa = actual_length - metadata_len;
 	if (aa != hdr_off ||
 	    hdr_off >= desc->urb->actual_length ||
 	    pkt_cnt == 0) {
@@ -954,6 +960,15 @@ static void ax88179_rx_fixup
 
 		le32_to_cpus(&pkt_hdr);
 		pkt_len = (pkt_hdr >> 16) & 0x1FFF;
+		if (!pkt_len)
+			continue;
+		if (((pkt_len + 7) & 0xFFF8) >
+		    hdr_off - (rx_data - (u8 *)desc->head))
+			goto malformed;
+		if (pkt_len < ETH_HLEN) {
+			stats->rx_length_errors++;
+			goto find_next_rx;
+		}
 
 		if (pkt_hdr & AX_RXHDR_CRC_ERR) {
 			stats->rx_crc_errors++;
@@ -964,7 +979,7 @@ static void ax88179_rx_fixup
 			goto find_next_rx;
 		}
 
-		skb = napi_alloc_skb(napi, pkt_len);
+		skb = napi_alloc_skb(&axdev->napi, pkt_len);
 		if (!skb) {
 			stats->rx_dropped++;
 			goto find_next_rx;
@@ -988,6 +1003,11 @@ static void ax88179_rx_fixup
 find_next_rx:
 		rx_data += (pkt_len + 7) & 0xFFF8;
 	}
+	return;
+
+malformed:
+	desc->urb->actual_length = 0;
+	stats->rx_length_errors++;
 }
 
 static int ax88179_system_suspend(struct ax_device *axdev)
