@@ -50,6 +50,7 @@ enum zram_pageflags {
 	ZRAM_UNDER_WB,	/* page is under writeback */
 	ZRAM_HUGE,	/* Incompressible page */
 	ZRAM_IDLE,	/* not accessed page since last idle marking */
+	ZRAM_RECOMP,	/* compressed with the secondary algorithm */
 
 	__NR_ZRAM_PAGEFLAGS,
 };
@@ -131,6 +132,13 @@ struct zram {
 	/* Private opt-in compressed backing-store state. */
 	bool wb_compressed;
 	struct zram_cwb *cwb;
+#endif
+	/* Only allocated when aged idle tracking is explicitly requested. */
+	ktime_t *idle_atime;
+	bool track_idle_age;
+#ifdef CONFIG_ZRAM_MULTI_COMP
+	struct zcomp *recomp;
+	char recomp_algorithm[CRYPTO_MAX_ALG_NAME];
 #endif
 };
 #endif

@@ -77,3 +77,13 @@ config ZRAM_MEMORY_TRACKING
 	  /sys/kernel/debug/zram/zramX/block_state.
 
 	  See Documentation/admin-guide/blockdev/zram.rst for more information.
+
+config ZRAM_MULTI_COMP
+	bool "Enable optional secondary compression algorithm"
+	depends on ZRAM
+	help
+	  Allow idle or incompressible pages to be recompressed with a
+	  secondary compression algorithm selected before device setup.
+	  No secondary streams are allocated unless configured by userspace.
+	  The secondary algorithm can save RAM at the cost of extra CPU
+	  cycles when recompression is requested. See the zram documentation.

@@ -16,6 +16,8 @@
 #include <linux/freezer.h>
 #include <linux/sched/signal.h>
 #include <linux/random.h>
+#include <linux/hash.h>
+#include <linux/vmalloc.h>
 
 #include "f2fs.h"
 #include "segment.h"
@@ -3319,6 +3321,155 @@ enum rw_hint f2fs_io_type_to_rw_hint(struct f2fs_sb_info *sbi,
 	return WRITE_LIFE_NOT_SET;
 }
 
+/*
+ * Block-age temperature hints based on upstream F2FS commit 71644dff4811.
+ *
+ * The vendor 5.15 tree has its own extent-cache, dedup and mount-option
+ * layout. Keep a separate bounded, one-block-extent cache rather than
+ * changing the read extent tree, inode layout or on-disk format. Cache
+ * misses and collisions simply fall back to the existing classification.
+ */
+#define F2FS_AGE_CACHE_BITS	12
+#define F2FS_AGE_CACHE_SIZE	(1U << F2FS_AGE_CACHE_BITS)
+#define F2FS_HOT_AGE		262144U
+#define F2FS_WARM_AGE		2621440U
+
+struct f2fs_age_entry {
+	spinlock_t lock;
+	nid_t ino;
+	u32 generation;
+	pgoff_t index;
+	block_t blkaddr;
+	u32 age;
+	u64 last_blocks;
+};
+
+struct f2fs_age_cache {
+	atomic64_t allocated;
+	struct f2fs_age_entry entries[F2FS_AGE_CACHE_SIZE];
+};
+
+int f2fs_init_age_cache(struct f2fs_sb_info *sbi)
+{
+	struct f2fs_age_cache *cache;
+	unsigned int i;
+
+	cache = kvzalloc(sizeof(*cache), GFP_KERNEL);
+	if (!cache)
+		return -ENOMEM;
+	for (i = 0; i < F2FS_AGE_CACHE_SIZE; i++)
+		spin_lock_init(&cache->entries[i].lock);
+	atomic64_set(&cache->allocated, 0);
+	sbi->age_cache = cache;
+	return 0;
+}
+
+void f2fs_destroy_age_cache(struct f2fs_sb_info *sbi)
+{
+	kvfree(sbi->age_cache);
+	sbi->age_cache = NULL;
+}
+
+static bool f2fs_age_eligible(struct f2fs_io_info *fio, struct inode *inode)
+{
+	/* Preserve vendor GC, pinned, compression, atomic, dedup and hints. */
+	return fio->sbi->age_cache && fio->type == DATA &&
+		F2FS_OPTION(fio->sbi).active_logs == 6 &&
+		(fio->io_type == FS_DATA_IO || fio->io_type == FS_CP_DATA_IO) &&
+		S_ISREG(inode->i_mode) && !page_private_gcing(fio->page) &&
+		!is_inode_flag_set(inode, FI_ALIGNED_WRITE) &&
+		!is_inode_flag_set(inode, FI_HOT_DATA) &&
+		!file_is_hot(inode) && !file_is_cold(inode) &&
+		!f2fs_need_compress_data(inode) &&
+		!f2fs_is_atomic_file(inode) && !f2fs_is_cow_file(inode) &&
+		inode->i_write_hint == WRITE_LIFE_NOT_SET;
+}
+
+static struct f2fs_age_entry *f2fs_age_slot(struct f2fs_age_cache *cache,
+			struct inode *inode, pgoff_t index)
+{
+	u64 key = ((u64)inode->i_ino << 32) ^ (u64)index ^
+		  (u64)inode->i_generation;
+
+	return &cache->entries[hash_64(key, F2FS_AGE_CACHE_BITS)];
+}
+
+/* Call with the entry locked; require the same data block before using age. */
+static bool f2fs_age_match(struct f2fs_age_entry *entry, struct inode *inode,
+			    pgoff_t index, block_t old)
+{
+	return __is_valid_data_blkaddr(old) && entry->blkaddr == old &&
+		entry->ino == inode->i_ino &&
+		entry->generation == inode->i_generation && entry->index == index;
+}
+
+static u32 f2fs_age_sample(struct f2fs_age_entry *entry, u64 now)
+{
+	/* Unsigned subtraction tolerates counter wrap; clamp before smoothing. */
+	u32 distance = clamp_t(u64, now - entry->last_blocks, 1, U32_MAX);
+
+	if (!entry->age)
+		return distance;
+	return div_u64(7ULL * entry->age + 3ULL * distance, 10);
+}
+
+static int f2fs_age_segment_type(struct f2fs_io_info *fio, int type)
+{
+	struct f2fs_age_cache *cache = fio->sbi->age_cache;
+	struct inode *inode;
+	struct f2fs_age_entry *entry;
+	pgoff_t index;
+	u32 age = 0;
+
+	if (!cache || type != CURSEG_WARM_DATA || fio->type != DATA)
+		return type;
+	inode = fio->page->mapping->host;
+	if (!f2fs_age_eligible(fio, inode))
+		return type;
+	index = fio->page->index;
+	entry = f2fs_age_slot(cache, inode, index);
+	spin_lock(&entry->lock);
+	if (f2fs_age_match(entry, inode, index, fio->old_blkaddr))
+		age = f2fs_age_sample(entry, atomic64_read(&cache->allocated));
+	spin_unlock(&entry->lock);
+
+	if (!age)
+		return type;
+	if (age <= F2FS_HOT_AGE)
+		return CURSEG_HOT_DATA;
+	if (age <= F2FS_WARM_AGE)
+		return CURSEG_WARM_DATA;
+	return CURSEG_COLD_DATA;
+}
+
+static void f2fs_record_block_age(struct f2fs_io_info *fio,
+				  struct inode *inode, block_t old)
+{
+	struct f2fs_age_cache *cache = fio->sbi->age_cache;
+	struct f2fs_age_entry *entry;
+	pgoff_t index;
+	u64 now;
+	u32 age = 0;
+
+	if (!cache || !__is_valid_data_blkaddr(fio->new_blkaddr) ||
+	    !f2fs_age_eligible(fio, inode) ||
+	    fio->page->mapping != inode->i_mapping)
+		return;
+	index = fio->page->index;
+	entry = f2fs_age_slot(cache, inode, index);
+	spin_lock(&entry->lock);
+	now = atomic64_read(&cache->allocated);
+	if (f2fs_age_match(entry, inode, index, old))
+		age = f2fs_age_sample(entry, now);
+	entry->ino = inode->i_ino;
+	entry->generation = inode->i_generation;
+	entry->index = index;
+	entry->blkaddr = fio->new_blkaddr;
+	entry->age = age;
+	entry->last_blocks = now;
+	spin_unlock(&entry->lock);
+}
+
 static int __get_segment_type_2(struct f2fs_io_info *fio)
 {
 	if (fio->type == DATA)
@@ -3480,6 +3631,9 @@ int f2fs_allocate_data_block(struct f2fs_sb_info *sbi, struct page *page,
 	locate_dirty_segment(sbi, GET_SEGNO(sbi, old_blkaddr));
 	locate_dirty_segment(sbi, GET_SEGNO(sbi, *new_blkaddr));
 
+	if (sbi->age_cache && IS_DATASEG(type))
+		atomic64_inc(&sbi->age_cache->allocated);
+
 	up_write(&sit_i->sentry_lock);
 
 	if (page && IS_NODESEG(type)) {
@@ -3544,7 +3698,14 @@ void f2fs_update_device_state(struct f2fs_sb_info *sbi, nid_t ino,
 static void do_write_page(struct f2fs_summary *sum, struct f2fs_io_info *fio)
 {
 	int type = __get_segment_type(fio);
-	bool keep_order = (f2fs_lfs_mode(fio->sbi) && type == CURSEG_COLD_DATA);
+	bool keep_order;
+
+	type = f2fs_age_segment_type(fio, type);
+	if (type == CURSEG_HOT_DATA)
+		fio->temp = HOT;
+	else if (type == CURSEG_COLD_DATA)
+		fio->temp = COLD;
+	keep_order = f2fs_lfs_mode(fio->sbi) && type == CURSEG_COLD_DATA;
 
 	if (keep_order)
 		f2fs_down_read(&fio->sbi->io_order_lock);
@@ -3624,6 +3785,7 @@ void f2fs_outplace_write_data(struct dnode_of_data *dn,
 	f2fs_bug_on(sbi, dn->data_blkaddr == NULL_ADDR);
 	set_summary(&sum, dn->nid, dn->ofs_in_node, fio->version);
 	do_write_page(&sum, fio);
+	f2fs_record_block_age(fio, dn->inode, dn->data_blkaddr);
 	f2fs_update_data_blkaddr(dn, fio->new_blkaddr);
 
 	f2fs_update_iostat(sbi, fio->io_type, F2FS_BLKSIZE);

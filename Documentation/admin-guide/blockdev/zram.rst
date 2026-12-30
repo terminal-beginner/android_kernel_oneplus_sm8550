@@ -441,3 +441,23 @@ properly.
 
 Nitin Gupta
 ngupta@vflare.org
+
+Optional aged idle tracking and secondary compression (5.15 backport)
+====================================================================
+
+Before setting disksize, write 1 to ``idle_age_tracking`` to allocate
+an access-time table. This adds eight bytes per logical RAM-backed page;
+otherwise the table is not allocated. Then a number written to ``idle``
+marks pages not accessed for at least that many seconds. The existing
+``idle=all`` semantics remain available. Reset disables age tracking.
+
+With CONFIG_ZRAM_MULTI_COMP, one secondary algorithm can be selected
+before disksize using ``recomp_algorithm`` (for example ``algo=zstd``).
+The primary compressor must be different. An unconfigured secondary
+uses no additional streams. After initialization, writing
+``type=idle``, ``type=huge`` or ``type=huge_idle`` to ``recompress``
+tries the secondary algorithm for matching resident pages. The original
+object is kept unless the result saves useful compressed size and a new
+object can be allocated without direct reclaim. Compressed writeback
+preserves the selected per-slot compressor for subsequent reads. Reset
+clears the secondary setting. These modes are never enabled automatically.

@@ -980,3 +980,15 @@ NVMe Zoned Namespace devices
   can start before the zone-capacity and span across zone-capacity boundary.
   Such spanning segments are also considered as usable segments. All blocks
   past the zone-capacity are considered unusable in these segments.
+
+
+Optional bounded age extent cache
+================================
+
+The mount option ``age_extent_cache`` enables block-age temperature
+hints for ordinary out-of-place data writes. This 5.15 compatibility
+implementation uses a fixed 4096-entry cache of one-block extents, keyed
+by inode number, generation, logical offset and last physical address.
+It is separate from the read extent cache and does not change disk format.
+Cache misses, special files, GC and explicit write hints use the existing
+classification. It is disabled by default; unmount to change the option.

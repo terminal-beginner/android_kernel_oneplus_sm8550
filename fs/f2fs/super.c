@@ -168,6 +168,7 @@ enum {
 	Opt_compress_mode,
 	Opt_compress_cache,
 	Opt_atgc,
+	Opt_age_extent_cache,
 	Opt_gc_merge,
 	Opt_nogc_merge,
 	Opt_discard_unit,
@@ -248,6 +249,7 @@ static match_table_t f2fs_tokens = {
 	{Opt_compress_mode, "compress_mode=%s"},
 	{Opt_compress_cache, "compress_cache"},
 	{Opt_atgc, "atgc"},
+	{Opt_age_extent_cache, "age_extent_cache"},
 	{Opt_gc_merge, "gc_merge"},
 	{Opt_nogc_merge, "nogc_merge"},
 	{Opt_discard_unit, "discard_unit=%s"},
@@ -1292,6 +1294,13 @@ static int parse_options(struct super_block *sb, char *options, bool is_remount)
 		case Opt_atgc:
 			set_opt(sbi, ATGC);
 			break;
+		case Opt_age_extent_cache:
+			/* No cache lifetime changes while writes are in flight. */
+			if (is_remount && !sbi->age_cache)
+				return -EINVAL;
+			if (!sbi->age_cache && f2fs_init_age_cache(sbi))
+				return -ENOMEM;
+			break;
 		case Opt_gc_merge:
 			set_opt(sbi, GC_MERGE);
 			break;
@@ -1727,6 +1736,7 @@ static void f2fs_put_super(struct super_block *sb)
 #ifdef CONFIG_UNICODE
 	utf8_unload(sb->s_encoding);
 #endif
+	f2fs_destroy_age_cache(sbi);
 	kfree(sbi);
 }
 
@@ -2120,6 +2130,8 @@ static int f2fs_show_options(struct seq_file *seq, struct dentry *root)
 
 	if (test_opt(sbi, ATGC))
 		seq_puts(seq, ",atgc");
+	if (sbi->age_cache)
+		seq_puts(seq, ",age_extent_cache");
 
 	if (F2FS_OPTION(sbi).discard_unit == DISCARD_UNIT_BLOCK)
 		seq_printf(seq, ",discard_unit=%s", "block");
@@ -4727,6 +4739,7 @@ free_options:
 free_sb_buf:
 	kfree(raw_super);
 free_sbi:
+	f2fs_destroy_age_cache(sbi);
 	if (sbi->s_chksum_driver)
 		crypto_free_shash(sbi->s_chksum_driver);
 	kfree(sbi);
