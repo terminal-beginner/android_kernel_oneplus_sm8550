@@ -373,6 +373,7 @@ enum fastpaths {
 	NR_WAKEUP_SELECT,
 #endif /* CONFIG_OPLUS_FEATURE_SCHED_SPREAD */
 	PIPELINE_FASTPATH,
+	CASS_SELECT,
 };
 
 static inline bool is_complex_sibling_idle(int cpu)
@@ -409,6 +410,211 @@ static inline bool walt_should_reject_fbt_cpu(struct walt_rq *wrq, struct task_s
 		return true;
 
 	return false;
+}
+
+/*
+ * capacity aware superset scheduler (cass) wake placement for WALT, based on
+ * the work of Sultan Alsawaf <sultan@kerneltoast.com>
+ *
+ * WALT already folds thermal, fmax and smart freq limits into capacity_orig_of(),
+ * and its cumulative runnable avg already covers cfs, rt and dl tasks
+ */
+struct walt_cass_cand {
+	int cpu;
+	bool prime;
+	unsigned int exit_lat;
+	unsigned long cap;
+	unsigned long cap_max;
+	unsigned long eff_util;
+	unsigned long util;
+};
+
+/* the prime cpu is a max capacity cluster with only one cpu in it */
+static inline bool walt_cass_prime_cpu(int cpu)
+{
+	struct walt_rq *wrq = (struct walt_rq *) cpu_rq(cpu)->android_vendor_data1;
+
+	return num_sched_clusters > 1 && is_max_cluster_cpu(cpu) &&
+		cpumask_weight(&wrq->cluster->cpus) == 1;
+}
+
+/* capacity of @cpu at its lowest hardware frequency */
+static inline unsigned long walt_cass_min_cap(int cpu)
+{
+	struct walt_rq *wrq = (struct walt_rq *) cpu_rq(cpu)->android_vendor_data1;
+	struct cpufreq_policy *pol = cpufreq_cpu_get_raw(cpu);
+	unsigned int max_freq = READ_ONCE(wrq->cluster->max_possible_freq);
+
+	if (!pol || !max_freq)
+		return 0;
+
+	return mult_frac(arch_scale_cpu_capacity(cpu), pol->cpuinfo.min_freq,
+			 max_freq);
+}
+
+/* sched_idle_cpu() is private to fair.c */
+static inline bool walt_cass_sched_idle(struct rq *rq)
+{
+	return rq->nr_running && rq->nr_running == rq->cfs.idle_h_nr_running;
+}
+
+/* returns true if @a is a better cpu than @b */
+static bool walt_cass_better(const struct walt_cass_cand *a,
+			     const struct walt_cass_cand *b,
+			     unsigned long p_util, int this_cpu, int prev_cpu,
+			     bool sync)
+{
+	unsigned long a_load = a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max;
+	unsigned long b_load = b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max;
+	bool a_fits, b_fits;
+
+	/* avoid overloaded cpus, take the less overloaded one if both are */
+	if (a->eff_util / a->cap_max != b->eff_util / b->cap_max)
+		return a->eff_util / a->cap_max < b->eff_util / b->cap_max;
+
+	if (a->eff_util > a->cap_max && b->eff_util > b->cap_max &&
+	    a_load != b_load)
+		return a_load < b_load;
+
+	/* prefer the cpu which fits the task, with 20% headroom */
+	a_fits = p_util * 1280 < a->cap_max * 1024;
+	b_fits = p_util * 1280 < b->cap_max * 1024;
+	if (a_fits != b_fits)
+		return a_fits;
+
+	if (a->prime != b->prime)
+		return b->prime;
+
+	/* lowest relative utilization */
+	if (a->util != b->util)
+		return a->util < b->util;
+
+	if (!!a->exit_lat != !!b->exit_lat)
+		return !!a->exit_lat;
+
+	if (sync && (a->cpu == this_cpu || b->cpu == this_cpu))
+		return a->cpu == this_cpu;
+
+	if (a->cap != b->cap)
+		return a->cap > b->cap;
+
+	if (a->exit_lat != b->exit_lat)
+		return a->exit_lat < b->exit_lat;
+
+	/* all cpus share one llc here, so only prev_cpu is left to check */
+	return a->cpu == prev_cpu;
+}
+
+/* must be called under rcu_read_lock() for idle_get_state() */
+static int walt_cass_best_cpu(struct task_struct *p, int prev_cpu, bool sync,
+			      int order_index,
+			      struct find_best_target_env *fbt_env,
+			      bool *ignore_cluster)
+{
+	struct walt_cass_cand best = { .cpu = -1 };
+	unsigned long uc_min = uclamp_eff_value(p, UCLAMP_MIN);
+	unsigned long p_util = task_util(p);
+	unsigned long floor_cap = 0;
+	int this_cpu = raw_smp_processor_id();
+	cpumask_t allowed, preferred;
+	bool has_idle = false;
+	int cpu;
+
+	cpumask_and(&allowed, p->cpus_ptr, cpu_active_mask);
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
+	task_tpd_mask(p, &allowed);
+	cpumask_and(&allowed, &allowed, p->cpus_ptr);
+	cpumask_and(&allowed, &allowed, cpu_active_mask);
+#endif
+
+	/* keep the start cluster picked by WALT for boosted and big tasks */
+	if (order_index > 0)
+		floor_cap = arch_scale_cpu_capacity(fbt_env->start_cpu);
+
+	cpumask_clear(&preferred);
+	for_each_cpu(cpu, &allowed) {
+		if (arch_scale_cpu_capacity(cpu) >= floor_cap &&
+		    !ignore_cluster[cpu_cluster(cpu)->id])
+			cpumask_set_cpu(cpu, &preferred);
+	}
+	if (cpumask_empty(&preferred))
+		cpumask_copy(&preferred, &allowed);
+
+#ifdef CONFIG_OPLUS_FEATURE_SCHED_SPREAD
+	{
+		cpumask_t spread;
+
+		/* spread tasks stay within the cpus chosen by sched_assist */
+		cpumask_clear(&spread);
+		sched_assist_spread_tasks(p, allowed, order_index,
+				fbt_env->end_index, fbt_env->skip_cpu, &spread,
+				fbt_env->strict_max);
+		cpumask_and(&spread, &spread, &allowed);
+		if (!cpumask_empty(&spread))
+			cpumask_copy(&preferred, &spread);
+	}
+#endif
+
+	for_each_cpu(cpu, &preferred) {
+		struct walt_rq *wrq = (struct walt_rq *) cpu_rq(cpu)->android_vendor_data1;
+		struct rq *rq = cpu_rq(cpu);
+		struct walt_cass_cand curr = { .cpu = cpu };
+		unsigned long cap_orig, irq, util;
+
+		if (walt_should_reject_fbt_cpu(wrq, p, cpu, order_index, fbt_env))
+			continue;
+#if IS_ENABLED(CONFIG_OPLUS_FEATURE_SCHED_ASSIST)
+		if (should_ux_task_skip_cpu(p, cpu))
+			continue;
+#endif
+		cap_orig = max(arch_scale_cpu_capacity(cpu), 1UL);
+		curr.cap_max = max(capacity_orig_of(cpu), 1UL);
+		curr.prime = walt_cass_prime_cpu(cpu);
+
+		/* get as close to the uclamp minimum as possible */
+		if (best.cpu >= 0 && curr.cap_max < uc_min &&
+		    curr.cap_max < best.cap_max)
+			continue;
+
+		if ((sync && cpu == this_cpu && rq->nr_running == 1) ||
+		    available_idle_cpu(cpu) || walt_cass_sched_idle(rq)) {
+			/*
+			 * a busy cpu may still win for boosted tasks, or when
+			 * the only idle one is prime
+			 */
+			if (!has_idle && !curr.prime &&
+			    (fbt_env->need_idle || uc_min <= walt_cass_min_cap(cpu))) {
+				best.cpu = -1;
+				has_idle = true;
+			}
+			curr.exit_lat = 1 + walt_get_idle_exit_latency(rq);
+		} else if (has_idle) {
+			continue;
+		}
+
+		/* unclipped on purpose, cpu_util() caps it at capacity */
+		util = wrq->walt_stats.cumulative_runnable_avg_scaled;
+		if (sync && cpu == this_cpu)
+			util -= min_t(unsigned long, util, task_util(current));
+
+		/* @p isn't queued anywhere, so add it to every cpu */
+		util += p_util;
+
+		irq = cpu_util_irq(rq);
+		curr.cap = curr.cap_max - min(irq, curr.cap_max - 1);
+		curr.eff_util = max(util + irq, uc_min);
+
+		/* relative to unthrottled capacity, keeps throttled cpus loaded */
+		curr.util = max(util, uc_min) * SCHED_CAPACITY_SCALE /
+			    (cap_orig - min(irq, cap_orig - 1));
+
+		if (best.cpu < 0 ||
+		    walt_cass_better(&curr, &best, p_util, this_cpu, prev_cpu,
+				     sync))
+			best = curr;
+	}
+
+	return best.cpu;
 }
 
 #define DIRE_STRAITS_PREV_NR_LIMIT 10
@@ -1163,6 +1369,22 @@ int walt_find_energy_efficient_cpu(struct task_struct *p, int prev_cpu,
 		(task_boost == TASK_BOOST_STRICT_MAX);
 	fbt_env.skip_cpu = walt_is_many_wakeup(sibling_count_hint) ?
 			   cpu : -1;
+
+	/* wakeups and forks only, running misfit tasks stay on the stock path */
+	if (READ_ONCE(sysctl_sched_cass_enable) && !p->on_rq) {
+		int cass_cpu = walt_cass_best_cpu(p, prev_cpu, sync,
+				order_index, &fbt_env, ignore_cluster);
+
+		/* No valid candidate: keep the original WALT selection path. */
+		if (cass_cpu >= 0 && cass_cpu < WALT_NR_CPUS &&
+		    cpu_active(cass_cpu) && !cpu_halted(cass_cpu) &&
+		    cpumask_test_cpu(cass_cpu, p->cpus_ptr)) {
+			best_energy_cpu = cass_cpu;
+			cpumask_set_cpu(cass_cpu, candidates);
+			fbt_env.fastpath = CASS_SELECT;
+			goto unlock;
+		}
+	}
 
 	walt_find_best_target(NULL, candidates, p, &fbt_env, ignore_cluster);
 
