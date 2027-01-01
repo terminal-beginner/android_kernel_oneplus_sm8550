@@ -50,7 +50,8 @@ static struct workqueue_struct *input_boost_wq;
 
 static struct work_struct input_boost_work;
 
-static bool sched_boost_active;
+/* Boost type owned by input-boost, or zero when inactive. */
+static int sched_boost_active;
 
 static struct delayed_work input_boost_rem;
 static u64 last_input_time;
@@ -93,19 +94,34 @@ static void update_policy_online(void)
 		if (!policy) {
 			pr_err("%s: cpufreq policy not found for cpu%d\n",
 							__func__, i);
-			return;
+			continue;
 		}
 
 		cpumask_andnot(&online_cpus, &online_cpus,
 						policy->related_cpus);
 		boost_adjust_notify(policy);
+		cpufreq_cpu_put(policy);
 	}
 	cpus_read_unlock();
 }
 
+static void release_input_sched_boost(void)
+{
+	int ret;
+
+	if (!sched_boost_active)
+		return;
+
+	/* Release only our request, not other scheduler boost clients. */
+	ret = sched_set_boost(-sched_boost_active);
+	if (ret)
+		pr_err("sched boost disable failed: %d\n", ret);
+	sched_boost_active = 0;
+}
+
 static void do_input_boost_rem(struct work_struct *work)
 {
-	unsigned int i, ret;
+	unsigned int i;
 	struct cpu_sync *i_sync_info;
 
 	/* Reset the input_boost_min for all CPUs in the system */
@@ -118,24 +134,17 @@ static void do_input_boost_rem(struct work_struct *work)
 	/* Update policies for all online CPUs */
 	update_policy_online();
 
-	if (sched_boost_active) {
-		ret = sched_set_boost(0);
-		if (!ret)
-			pr_err("input-boost: sched boost disable failed\n");
-		sched_boost_active = false;
-	}
+	release_input_sched_boost();
 }
 
 static void do_input_boost(struct work_struct *work)
 {
-	unsigned int cpu, ret;
+	unsigned int cpu;
+	int ret, boost_type;
 	struct cpu_sync *i_sync_info;
 
 	cancel_delayed_work_sync(&input_boost_rem);
-	if (sched_boost_active) {
-		sched_set_boost(0);
-		sched_boost_active = false;
-	}
+	release_input_sched_boost();
 
 	/* Set the input_boost_min for all CPUs in the system */
 	pr_debug("Setting input boost min for all CPUs\n");
@@ -148,12 +157,13 @@ static void do_input_boost(struct work_struct *work)
 	update_policy_online();
 
 	/* Enable scheduler boost to migrate tasks to big cluster */
-	if (sysctl_sched_boost_on_input > 0) {
-		ret = sched_set_boost(sysctl_sched_boost_on_input);
+	boost_type = READ_ONCE(sysctl_sched_boost_on_input);
+	if (boost_type > 0) {
+		ret = sched_set_boost(boost_type);
 		if (ret)
-			pr_err("input-boost: sched boost enable failed\n");
+			pr_err("sched boost enable failed: %d\n", ret);
 		else
-			sched_boost_active = true;
+			sched_boost_active = boost_type;
 	}
 
 	queue_delayed_work(input_boost_wq, &input_boost_rem,
@@ -285,13 +295,10 @@ int input_boost_init(void)
 							__func__, cpu);
 			return -ESRCH;
 		}
-#if IS_ENABLED(CONFIG_OPLUS_OMRG)
+		/* No input boost is active at init; do not pin a policy floor. */
 		ret = freq_qos_add_request(&policy->constraints, req,
-						FREQ_QOS_MIN, policy->cpuinfo.min_freq);
-#else
-		ret = freq_qos_add_request(&policy->constraints, req,
-						FREQ_QOS_MIN, policy->min);
-#endif
+						FREQ_QOS_MIN, 0);
+		cpufreq_cpu_put(policy);
 		if (ret < 0) {
 			pr_err("%s: Failed to add freq constraint (%d)\n",
 							__func__, ret);
