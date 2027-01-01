@@ -3270,7 +3270,9 @@ ufs_qcom_ioctl(struct scsi_device *dev, unsigned int cmd, void __user *buffer)
 		break;
         /*feature-memorymonitor-v001-3-begin*/
 	case UFS_IOCTL_MONITOR:
-		pm_runtime_get_sync(hba->dev);
+		err = pm_runtime_resume_and_get(hba->dev);
+		if (err < 0)
+			break;
 		err = ufs_ioctl_monitor(dev, buffer);
 		pm_runtime_put_sync(hba->dev);
 		break;
@@ -5917,8 +5919,11 @@ static ssize_t hibern8_count_show(struct device *dev,
 	u32 hw_h8_exit;
 	u32	sw_h8_exit;
 	struct ufs_hba *hba = dev_get_drvdata(dev);
+	int ret;
 
-	pm_runtime_get_sync(hba->dev);
+	ret = pm_runtime_resume_and_get(hba->dev);
+	if (ret < 0)
+		return ret;
 	ufshcd_hold(hba, false);
 	hw_h8_enter = ufshcd_readl(hba, REG_UFS_HW_H8_ENTER_CNT);
 	sw_h8_enter = ufshcd_readl(hba, REG_UFS_SW_H8_ENTER_CNT);
