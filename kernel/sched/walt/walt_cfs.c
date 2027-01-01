@@ -464,17 +464,21 @@ static bool walt_cass_better(const struct walt_cass_cand *a,
 			     unsigned long p_util, int this_cpu, int prev_cpu,
 			     bool sync)
 {
-	unsigned long a_load = a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max;
-	unsigned long b_load = b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max;
+	unsigned long a_over = a->eff_util / a->cap_max;
+	unsigned long b_over = b->eff_util / b->cap_max;
 	bool a_fits, b_fits;
 
 	/* avoid overloaded cpus, take the less overloaded one if both are */
-	if (a->eff_util / a->cap_max != b->eff_util / b->cap_max)
-		return a->eff_util / a->cap_max < b->eff_util / b->cap_max;
+	if (a_over != b_over)
+		return a_over < b_over;
 
-	if (a->eff_util > a->cap_max && b->eff_util > b->cap_max &&
-	    a_load != b_load)
-		return a_load < b_load;
+	if (a->eff_util > a->cap_max && b->eff_util > b->cap_max) {
+		unsigned long a_load = a->eff_util * SCHED_CAPACITY_SCALE / a->cap_max;
+		unsigned long b_load = b->eff_util * SCHED_CAPACITY_SCALE / b->cap_max;
+
+		if (a_load != b_load)
+			return a_load < b_load;
+	}
 
 	/* prefer the cpu which fits the task, with 20% headroom */
 	a_fits = p_util * 1280 < a->cap_max * 1024;
