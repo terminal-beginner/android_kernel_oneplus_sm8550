@@ -308,6 +308,6 @@ done:
 
 void walt_boost_init(void)
 {
-	/* force call the callbacks for default boost */
-	sched_set_boost(FULL_THROTTLE_BOOST);
+	/* Start with normal task placement; clients may request boost later. */
+	sched_set_boost(NO_BOOST);
 }
